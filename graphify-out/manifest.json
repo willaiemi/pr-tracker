@@ -1,0 +1,78 @@
+{
+  "/Users/will/coding/pr-tracker-extension/tailwind.config.js": {
+    "mtime": 1778180010.7928674,
+    "hash": "901a4eb07d85d8a1f5b1c08fb592d854"
+  },
+  "/Users/will/coding/pr-tracker-extension/manifest.config.ts": {
+    "mtime": 1778272798.9382863,
+    "hash": "16fd14999d9ca2e1e872e332eac3b20b"
+  },
+  "/Users/will/coding/pr-tracker-extension/vite.config.ts": {
+    "mtime": 1778253294.1049638,
+    "hash": "f2eaf1cdfee5b8ce3090a3a8116a0a7b"
+  },
+  "/Users/will/coding/pr-tracker-extension/postcss.config.js": {
+    "mtime": 1778180012.9895172,
+    "hash": "c735540bb63936a123bc867d950c9f69"
+  },
+  "/Users/will/coding/pr-tracker-extension/src/background/index.ts": {
+    "mtime": 1778372171.4885535,
+    "hash": "4bafea5360c9e46c89edde619dbe32d7"
+  },
+  "/Users/will/coding/pr-tracker-extension/src/popup/App.tsx": {
+    "mtime": 1778372479.5834186,
+    "hash": "5c0832fdd66bd066f318a233e0423554"
+  },
+  "/Users/will/coding/pr-tracker-extension/src/popup/main.tsx": {
+    "mtime": 1778273846.7393146,
+    "hash": "83332e53f4f4525333e5ca936557edfd"
+  },
+  "/Users/will/coding/pr-tracker-extension/src/popup/components/SettingsView.tsx": {
+    "mtime": 1778373517.361122,
+    "hash": "e4c7c68f745bcb0b622587b6681e9f23"
+  },
+  "/Users/will/coding/pr-tracker-extension/src/popup/components/StatusBadges.tsx": {
+    "mtime": 1778273828.6594427,
+    "hash": "abc54b9ee3afc2938140d496c6a62fc2"
+  },
+  "/Users/will/coding/pr-tracker-extension/src/popup/components/PRRow.tsx": {
+    "mtime": 1778276077.9652762,
+    "hash": "1f847a81e5fa605a5dd069c701ec9c6c"
+  },
+  "/Users/will/coding/pr-tracker-extension/src/lib/github.ts": {
+    "mtime": 1778373421.5302005,
+    "hash": "700f0a1b5fcfa618ef5557822d278d56"
+  },
+  "/Users/will/coding/pr-tracker-extension/src/lib/queries.ts": {
+    "mtime": 1778373503.3122315,
+    "hash": "d72134b8b3cab28121497851292fae64"
+  },
+  "/Users/will/coding/pr-tracker-extension/src/lib/storage.ts": {
+    "mtime": 1778180026.0030105,
+    "hash": "fcee454941c9f5052891cbf4e46b426b"
+  },
+  "/Users/will/coding/pr-tracker-extension/src/lib/types.ts": {
+    "mtime": 1778371494.3294754,
+    "hash": "087752045b14e442540ebfffc84d646d"
+  },
+  "/Users/will/coding/pr-tracker-extension/src/popup/index.html": {
+    "mtime": 1778180070.2128377,
+    "hash": "ad1be303139a2f3f3d0ac4881a315ce8"
+  },
+  "/Users/will/coding/pr-tracker-extension/icons/icon16.png": {
+    "mtime": 1778275575.8258286,
+    "hash": "927ca426f16f686ca7aecb61f776db7e"
+  },
+  "/Users/will/coding/pr-tracker-extension/icons/icon48.png": {
+    "mtime": 1778275575.8511472,
+    "hash": "043b881f71989b632ba3d9951e902bfb"
+  },
+  "/Users/will/coding/pr-tracker-extension/icons/icon128.png": {
+    "mtime": 1778275575.8727534,
+    "hash": "d05fe83f30b572160586dd377f963933"
+  },
+  "/Users/will/coding/pr-tracker-extension/icons/new_logo.png": {
+    "mtime": 1778275544.4938953,
+    "hash": "5ce0d002bbd521294525261bb7f2f39b"
+  }
+}

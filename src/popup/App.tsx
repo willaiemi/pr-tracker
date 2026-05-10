@@ -1,0 +1,242 @@
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { getCachedData, getSettings, saveSettings } from "../lib/storage";
+import { needsAction } from "../lib/queries";
+import { DEFAULT_SETTINGS } from "../lib/types";
+import type { Settings } from "../lib/types";
+import PRRow from "./components/PRRow";
+import SettingsView from "./components/SettingsView";
+
+export default function App() {
+  const { data, isLoading, refetch } = useQuery({
+    queryKey: ["prs"],
+    queryFn: getCachedData,
+  });
+
+  const [syncing, setSyncing] = useState(false);
+  const [view, setView] = useState<"prs" | "settings">("prs");
+  const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
+  // Quick filter — not persisted, resets on popup close
+  const [filterNeedsAction, setFilterNeedsAction] = useState(false);
+  // Tick once per second to make the "Xs ago" counter live
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const i = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(i);
+  }, []);
+
+  useEffect(() => {
+    getSettings().then(setSettings);
+  }, []);
+
+  useEffect(() => {
+    chrome.storage.local.get("syncing").then((r) => setSyncing(!!r.syncing));
+    // Only auto-refresh on popup open if the cache is older than 60s; saves rate-limit budget
+    getCachedData().then((cached) => {
+      const fetchedAt = cached?.fetchedAt ? new Date(cached.fetchedAt).getTime() : 0;
+      if (Date.now() - fetchedAt > 60_000) {
+        chrome.runtime.sendMessage({ type: "REFRESH" });
+      }
+    });
+    const listener = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (area !== "local") return;
+      if (changes.syncing) setSyncing(!!changes.syncing.newValue);
+      if (changes.cachedData) refetch();
+    };
+    chrome.storage.onChanged.addListener(listener);
+    return () => chrome.storage.onChanged.removeListener(listener);
+  }, [refetch]);
+
+  async function handleHideRepo(repo: string) {
+    const current = await getSettings();
+    const already = (current.ignoredRepos ?? []).map((r) => r.toLowerCase());
+    if (already.includes(repo.toLowerCase())) return;
+    const next = { ...current, ignoredRepos: [...(current.ignoredRepos ?? []), repo] };
+    await saveSettings(next);
+    setSettings(next);
+    chrome.runtime.sendMessage({ type: "REFRESH" });
+  }
+
+  async function handleHidePR(id: number) {
+    const current = await getSettings();
+    const already = current.ignoredPRs ?? [];
+    if (already.includes(id)) return;
+    const next = { ...current, ignoredPRs: [...already, id] };
+    await saveSettings(next);
+    setSettings(next);
+    chrome.runtime.sendMessage({ type: "REFRESH" });
+  }
+
+  async function toggleShowDrafts() {
+    const current = await getSettings();
+    const next = { ...current, showDrafts: !current.showDrafts };
+    await saveSettings(next);
+    setSettings(next);
+    // Drafts are always fetched; toggle is client-side. No REFRESH needed.
+  }
+
+  const ignoredRepoSet = new Set((settings.ignoredRepos ?? []).map((r) => r.toLowerCase()));
+  const ignoredPRSet = new Set(settings.ignoredPRs ?? []);
+  const ignoredAuthorSet = new Set((settings.ignoredAuthors ?? []).map((a) => a.toLowerCase()));
+  const cutoff = Date.now() - settings.freshnessFilterDays * 24 * 60 * 60 * 1000;
+  const allPRs = data?.prs ?? [];
+
+  // Filter at render time so hiding and quick-filter changes take effect immediately
+  const prs = allPRs.filter((pr) => {
+    if (ignoredRepoSet.has(pr.repo.toLowerCase())) return false;
+    if (ignoredPRSet.has(pr.id)) return false;
+    if (ignoredAuthorSet.has(pr.author.toLowerCase())) return false;
+    if (!settings.showDrafts && pr.isDraft) return false;
+    const updated = new Date(pr.updatedAt).getTime();
+    if (!isNaN(updated) && updated < cutoff) return false;
+    if (filterNeedsAction && !needsAction(pr)) return false;
+    return true;
+  });
+
+  const actionCount = allPRs.filter((pr) => {
+    if (ignoredRepoSet.has(pr.repo.toLowerCase())) return false;
+    if (ignoredPRSet.has(pr.id)) return false;
+    if (ignoredAuthorSet.has(pr.author.toLowerCase())) return false;
+    return needsAction(pr);
+  }).length;
+
+  const fetchedAtMs = data?.fetchedAt ? new Date(data.fetchedAt).getTime() : 0;
+  const elapsed = fetchedAtMs > 0 ? Math.max(0, Math.floor((now - fetchedAtMs) / 1000)) : null;
+  function formatElapsed(s: number): string {
+    if (s < 60) return `${s}s ago`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    if (m < 60) return `${m}m ${rem}s ago`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}m ago`;
+  }
+
+  const showDrafts = !!settings.showDrafts;
+
+  const isSidebar = typeof document !== "undefined" && document.body.getAttribute("data-mode") === "sidebar";
+  return (
+    <div className={`flex flex-col h-full ${isSidebar ? "" : "max-h-[600px]"}`}>
+      {/* Header */}
+      <div className="flex items-center justify-between px-3 py-2 border-b border-[var(--bg-subtle)] bg-[var(--bg-elevated)] sticky top-0">
+        <div className="flex items-center gap-2">
+          {view === "settings" ? (
+            <button
+              onClick={() => setView("prs")}
+              className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors p-1 rounded -ml-1"
+              title="Back"
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+                <path d="M7.78 12.53a.75.75 0 0 1-1.06 0L2.47 8.28a.75.75 0 0 1 0-1.06l4.25-4.25a.751.751 0 0 1 1.042.018.751.751 0 0 1 .018 1.042L4.81 7h7.44a.75.75 0 0 1 0 1.5H4.81l2.97 2.97a.75.75 0 0 1 0 1.06Z" />
+              </svg>
+            </button>
+          ) : null}
+          {(view === "settings" || !isSidebar) && (
+            <span className="font-semibold text-[var(--text-primary)] text-sm">
+              {view === "settings" ? "Settings" : "PR Tracker"}
+            </span>
+          )}
+          {view === "prs" && actionCount > 0 && (
+            <span className="bg-[var(--danger)] text-white text-xs font-bold rounded-full px-1.5 py-0.5 min-w-[18px] text-center leading-none">
+              {actionCount}
+            </span>
+          )}
+        </div>
+        {view === "prs" && (
+          <div className="flex items-center gap-2">
+            {elapsed !== null && (
+              <span className="text-[var(--text-secondary)] text-xs tabular-nums">
+                {formatElapsed(elapsed)}
+              </span>
+            )}
+            <button
+              onClick={() => chrome.runtime.sendMessage({ type: "REFRESH" })}
+              className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors p-1 rounded"
+              title="Refresh"
+            >
+              <svg
+                width="14" height="14" viewBox="0 0 16 16" fill="currentColor"
+                className={syncing ? "animate-spin [animation-direction:reverse]" : ""}
+              >
+                <path d="M1.705 8.005a.75.75 0 0 1 .834.656 5.5 5.5 0 0 0 9.592 2.97l-1.204-1.204a.25.25 0 0 1 .177-.427h3.646a.25.25 0 0 1 .25.25l.001 3.646a.25.25 0 0 1-.427.177l-1.38-1.38A7.002 7.002 0 0 1 1.05 8.84a.75.75 0 0 1 .656-.834ZM8 2.5a5.487 5.487 0 0 0-4.131 1.869l1.204 1.204A.25.25 0 0 1 4.896 6H1.25A.25.25 0 0 1 1 5.75V2.104a.25.25 0 0 1 .427-.177l1.38 1.38A7.002 7.002 0 0 1 14.95 7.16a.75.75 0 0 1-1.49.178A5.5 5.5 0 0 0 8 2.5Z" />
+              </svg>
+            </button>
+            <button
+              onClick={() => setView("settings")}
+              className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors p-1 rounded"
+              title="Settings"
+            >
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+                <path d="M8 0a8.2 8.2 0 0 1 .701.031C9.444.095 9.99.645 10.16 1.29l.288 1.107c.018.066.079.158.212.224.231.114.454.243.668.386.123.082.233.09.299.071l1.103-.303c.644-.176 1.392.021 1.82.63.27.385.506.792.704 1.218.315.675.111 1.422-.364 1.891l-.814.806c-.049.048-.098.147-.088.294.016.257.016.515 0 .772-.01.147.038.246.088.294l.814.806c.475.469.679 1.216.364 1.891a7.977 7.977 0 0 1-.704 1.217c-.428.61-1.176.807-1.82.63l-1.102-.302c-.067-.019-.177-.011-.3.071a5.909 5.909 0 0 1-.668.386c-.133.066-.194.158-.211.224l-.29 1.106c-.168.646-.715 1.196-1.458 1.26a8.006 8.006 0 0 1-1.402 0c-.743-.064-1.289-.614-1.458-1.26l-.289-1.106c-.018-.066-.079-.158-.212-.224a5.738 5.738 0 0 1-.668-.386c-.123-.082-.233-.09-.299-.071l-1.103.303c-.644.176-1.392-.021-1.82-.63a8.012 8.012 0 0 1-.704-1.218c-.315-.675-.111-1.422.364-1.891l.814-.806c.049-.048.098-.147.088-.294a6.214 6.214 0 0 1 0-.772c.01-.147-.038-.246-.088-.294l-.814-.806C.075 6.67-.129 5.922.186 5.248a7.98 7.98 0 0 1 .704-1.217c.428-.61 1.176-.807 1.82-.63l1.102.302c.067.019.177.011.3-.071.214-.143.437-.272.668-.386.133-.066.194-.158.211-.224l.29-1.106C5.36.645 5.905.095 6.648.03 7.099.01 7.55 0 8 0Zm-.571 1.525c-.036.003-.108.036-.137.146l-.289 1.105c-.147.561-.549.967-.998 1.189-.173.086-.34.183-.5.29-.417.278-.97.423-1.529.27l-1.103-.303c-.109-.03-.175.016-.195.045-.22.312-.412.644-.573.99-.014.031-.021.11.059.19l.815.806c.411.406.562.957.53 1.456a4.709 4.709 0 0 0 0 .582c.032.499-.119 1.05-.53 1.456l-.815.806c-.081.08-.073.159-.059.19.162.346.353.677.573.989.02.03.085.076.195.046l1.102-.303c.56-.153 1.113-.008 1.53.27.161.107.328.204.501.29.447.222.85.629.997 1.189l.289 1.105c.029.109.101.143.137.146a6.6 6.6 0 0 0 1.142 0c.036-.003.108-.036.137-.146l.289-1.105c.147-.561.549-.967.998-1.189.173-.086.34-.183.5-.29.417-.278.97-.423 1.529-.27l1.103.303c.109.029.175-.016.195-.045.22-.313.411-.644.573-.99.014-.031.021-.11-.059-.19l-.815-.806c-.411-.406-.562-.957-.53-1.456a4.709 4.709 0 0 0 0-.582c-.032-.499.119-1.05.53-1.456l.815-.806c.081-.08.073-.159.059-.19a6.464 6.464 0 0 0-.573-.989c-.02-.03-.085-.076-.195-.046l-1.102.303c-.56.153-1.113.008-1.53-.27a4.44 4.44 0 0 0-.501-.29c-.447-.222-.85-.629-.997-1.189l-.289-1.105c-.029-.11-.101-.143-.137-.146a6.6 6.6 0 0 0-1.142 0ZM11 8a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
+              </svg>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Quick filter bar — only shown in PR list view */}
+      {view === "prs" && (
+        <div className="flex items-center gap-1.5 px-3 py-1.5 border-b border-[var(--bg-subtle)] bg-[var(--bg-canvas)]">
+          <button
+            onClick={() => setFilterNeedsAction((v) => !v)}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border transition-colors ${
+              filterNeedsAction
+                ? "bg-[var(--warning)]/10 border-[var(--warning)] text-[var(--warning)]"
+                : "bg-transparent border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--text-secondary)]"
+            }`}
+            title="Show only PRs that need your action"
+          >
+            Needs action
+          </button>
+          <button
+            onClick={toggleShowDrafts}
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border transition-colors ${
+              showDrafts
+                ? "bg-[var(--accent-blue)]/10 border-[var(--accent-blue)] text-[var(--accent-blue)]"
+                : "bg-transparent border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--text-secondary)]"
+            }`}
+            title="Include draft PRs (triggers a re-fetch)"
+          >
+            {showDrafts ? "Drafts on" : "Drafts"}
+          </button>
+        </div>
+      )}
+
+      {/* Body */}
+      <div className="overflow-y-auto flex-1 min-h-0">
+        {view === "settings" ? (
+          <SettingsView />
+        ) : (
+          <>
+            {data?.error && (
+              <div className="px-3 py-2 text-[var(--danger)] text-xs bg-[var(--bg-elevated)] border-b border-[var(--bg-subtle)]">
+                {data.error}
+              </div>
+            )}
+            {isLoading && prs.length === 0 && (
+              <div className="flex items-center justify-center py-12 text-[var(--text-secondary)]">
+                Loading…
+              </div>
+            )}
+            {!isLoading && prs.length === 0 && !data?.error && (
+              <div className="flex flex-col items-center justify-center py-12 gap-2 text-[var(--text-secondary)]">
+                <svg width="24" height="24" viewBox="0 0 16 16" fill="currentColor">
+                  <path d="M8 9.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
+                  <path d="M8 0a8 8 0 1 1 0 16A8 8 0 0 1 8 0ZM1.5 8a6.5 6.5 0 1 0 13 0 6.5 6.5 0 0 0-13 0Z" />
+                </svg>
+                <span className="text-sm">No PRs to review</span>
+              </div>
+            )}
+            {prs.map((pr) => (
+              <PRRow
+                key={pr.id}
+                pr={pr}
+                onHideRepo={handleHideRepo}
+                onHidePR={handleHidePR}
+              />
+            ))}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
