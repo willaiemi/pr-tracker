@@ -1,6 +1,7 @@
 import type { Settings, PRData, CachedData, ReviewState, CIStatus } from "./types";
 import { getGraphqlClient } from "./github";
 import { getAuthenticatedUser, setAuthenticatedUser, getCachedData } from "./storage";
+import { resolveTeamMembers } from "./teamMembers";
 
 // ---------- GraphQL response shapes ----------
 
@@ -21,8 +22,11 @@ interface GqlReview {
 interface GqlContextNode {
   __typename: string;
   // CheckRun
+  name?: string;
   status?: string;
   conclusion?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
   // StatusContext
   state?: string;
 }
@@ -37,6 +41,7 @@ interface GqlReviewRequestNode {
 
 interface GqlPullRequest {
   __typename: "PullRequest";
+  id: string;
   databaseId: number | null;
   number: number;
   title: string;
@@ -66,6 +71,8 @@ interface GqlPullRequest {
     nodes: Array<{
       commit: {
         oid: string;
+        pushedDate: string | null;
+        committedDate: string | null;
         statusCheckRollup: {
           state: string;
           contexts: { nodes: GqlContextNode[] | null } | null;
@@ -100,6 +107,7 @@ const SEARCH_QUERY = /* GraphQL */ `
       nodes {
         __typename
         ... on PullRequest {
+          id
           databaseId
           number
           title
@@ -139,12 +147,14 @@ const SEARCH_QUERY = /* GraphQL */ `
             nodes {
               commit {
                 oid
+                pushedDate
+                committedDate
                 statusCheckRollup {
                   state
                   contexts(first: 100) {
                     nodes {
                       __typename
-                      ... on CheckRun { status conclusion }
+                      ... on CheckRun { name status conclusion startedAt completedAt }
                       ... on StatusContext { state }
                     }
                   }
@@ -174,13 +184,36 @@ function mapMergeStateStatus(v: GqlPullRequest["mergeStateStatus"]): string {
   return v.toLowerCase();
 }
 
+function checkRunTimestamp(c: GqlContextNode): number {
+  const t = c.completedAt ?? c.startedAt;
+  return t ? new Date(t).getTime() : 0;
+}
+
 function deriveCi(
   rollupContexts: GqlContextNode[]
 ): { ciStatus: CIStatus; ciTotal: number; ciFailed: number } {
-  const ciTotal = rollupContexts.length;
+  // Dedupe CheckRuns: GitHub returns every run (including superseded ones from
+  // re-runs) in statusCheckRollup.contexts. Group by name and keep the latest
+  // by completedAt (falling back to startedAt for in-progress runs).
+  const latestCheckByName = new Map<string, GqlContextNode>();
+  const statusContexts: GqlContextNode[] = [];
+  for (const c of rollupContexts) {
+    if (c.__typename === "CheckRun") {
+      const key = c.name ?? "";
+      const existing = latestCheckByName.get(key);
+      if (!existing || checkRunTimestamp(c) > checkRunTimestamp(existing)) {
+        latestCheckByName.set(key, c);
+      }
+    } else if (c.__typename === "StatusContext") {
+      statusContexts.push(c);
+    }
+  }
+
+  const deduped = [...latestCheckByName.values(), ...statusContexts];
+  const ciTotal = deduped.length;
   let ciFailed = 0;
   let ciPending = 0;
-  for (const c of rollupContexts) {
+  for (const c of deduped) {
     if (c.__typename === "CheckRun") {
       if (c.conclusion === "FAILURE" || c.conclusion === "TIMED_OUT") ciFailed++;
       else if (c.status === "IN_PROGRESS" || c.status === "QUEUED" || c.status === "PENDING") ciPending++;
@@ -267,9 +300,45 @@ function buildPRData(
 
   const author = node.author?.login ?? "";
   const id = node.databaseId ?? 0;
+  const isMine = author === myLogin;
+
+  const headCommit = node.commits?.nodes?.[0]?.commit ?? null;
+  const pushCutoff = headCommit?.pushedDate ?? headCommit?.committedDate ?? null;
+  const pushCutoffMs = pushCutoff ? new Date(pushCutoff).getTime() : null;
+  const updatedMs = new Date(node.updatedAt).getTime();
+  const mergeStateLower = mapMergeStateStatus(node.mergeStateStatus);
+
+  const attentionReasons: string[] = [];
+  let isReadyToMerge = false;
+  if (isMine && !node.isDraft) {
+    if (pushCutoffMs != null && updatedMs > pushCutoffMs) {
+      attentionReasons.push("New activity");
+    }
+    const changesRequested = reviewNodes.some(
+      (r) =>
+        r &&
+        r.author?.login !== myLogin &&
+        r.state === "CHANGES_REQUESTED" &&
+        r.submittedAt &&
+        pushCutoffMs != null &&
+        new Date(r.submittedAt).getTime() > pushCutoffMs
+    );
+    if (changesRequested) attentionReasons.push("Changes requested");
+    if (ciStatus === "failure") attentionReasons.push("CI failing");
+    if (
+      mergeStateLower === "clean" &&
+      approvers.length >= 1 &&
+      ciStatus !== "failure"
+    ) {
+      isReadyToMerge = true;
+      attentionReasons.push("Ready to merge");
+    }
+  }
+  const needsAttention = attentionReasons.length > 0;
 
   return {
     id,
+    nodeId: node.id,
     url: node.url,
     title: node.title,
     repo,
@@ -283,7 +352,7 @@ function buildPRData(
     headSha,
     isDraft: node.isDraft,
     mergeable: mapMergeable(node.mergeable),
-    mergeableState: mapMergeStateStatus(node.mergeStateStatus),
+    mergeableState: mergeStateLower,
     myReviewState: lastReview ? lastReview.state : null,
     myLastReviewCommitId,
     hasNewCommits,
@@ -294,8 +363,11 @@ function buildPRData(
     ciTotal,
     ciFailed,
     matchedSources,
-    isMine: author === myLogin,
+    isMine,
     requestedTeams,
+    isReadyToMerge,
+    needsAttention,
+    attentionReasons,
   };
 }
 
@@ -353,43 +425,68 @@ async function runSearchQuery(
 
 // ---------- Public API ----------
 
-export function buildQueryPreview(settings: Settings, myLogin: string): string[] {
-  const sourceQuals: Array<{ q: string; label: string }> = [];
-  if (settings.includeReviewRequestedMe !== false) {
-    sourceQuals.push({ q: "review-requested:@me", label: "req:@me" });
-    sourceQuals.push({ q: "reviewed-by:@me", label: "reviewed:@me" });
+const REQUIRED_SCOPES = ["repo", "read:org"] as const;
+
+export type ScopeValidationResult = { ok: true } | { ok: false; reason: string };
+
+export async function validateTokenScopes(pat: string): Promise<ScopeValidationResult> {
+  let res: Response;
+  try {
+    res = await fetch("https://api.github.com/user", {
+      headers: {
+        Authorization: `Bearer ${pat}`,
+        Accept: "application/vnd.github+json",
+      },
+    });
+  } catch (err) {
+    return { ok: false, reason: `Could not reach GitHub to verify token scopes: ${err instanceof Error ? err.message : String(err)}` };
   }
-  if (settings.includeOwnPRs) {
-    sourceQuals.push({ q: `author:${myLogin || "@me"}`, label: "my PRs" });
+
+  if (!res.ok) {
+    return { ok: false, reason: `GitHub rejected the token (HTTP ${res.status}).` };
   }
-  for (const a of settings.teammates) sourceQuals.push({ q: `author:${a}`, label: `by:${a}` });
-  for (const t of settings.teams) sourceQuals.push({ q: `team-review-requested:${t}`, label: `team:${t}` });
-  for (const r of (settings.sourceRepos ?? [])) sourceQuals.push({ q: `repo:${r}`, label: `repo:${r}` });
-  for (const o of (settings.sourceOrgs ?? [])) sourceQuals.push({ q: `org:${o}`, label: `org:${o}` });
 
-  const scopeQuals: Array<{ q: string; label: string }> = [];
-  for (const o of settings.orgs) scopeQuals.push({ q: `org:${o}`, label: `org:${o}` });
-  for (const r of settings.repos) scopeQuals.push({ q: `repo:${r}`, label: `repo:${r}` });
-  for (const t of (settings.scopeTeams ?? [])) scopeQuals.push({ q: `team-review-requested:${t}`, label: `scope-team:${t}` });
-  for (const a of (settings.scopeAuthors ?? [])) scopeQuals.push({ q: `author:${a}`, label: `scope-by:${a}` });
+  const header = res.headers.get("x-oauth-scopes");
+  // Fine-grained PATs return an empty (or missing) x-oauth-scopes header.
+  if (header === null || header.trim() === "") {
+    return {
+      ok: false,
+      reason: "This looks like a fine-grained token. This extension needs a classic PAT with exactly `repo` and `read:org` scopes.",
+    };
+  }
 
-  const ignoreSuffix = (settings.ignoredAuthors ?? []).map((a) => `-author:${a}`).join(" ");
-  const base = `is:pr is:open${ignoreSuffix ? ` ${ignoreSuffix}` : ""}`;
+  const scopes = header.split(",").map((s) => s.trim()).filter(Boolean);
+  const scopeSet = new Set(scopes);
+  const required = new Set<string>(REQUIRED_SCOPES);
 
-  if (sourceQuals.length === 0 && scopeQuals.length === 0) return [];
-  if (sourceQuals.length === 0) return scopeQuals.map((sc) => `${base} ${sc.q}`);
-  return sourceQuals.map((src) => `${base} ${src.q}`);
+  const missing = [...required].filter((s) => !scopeSet.has(s));
+  if (missing.length > 0) {
+    return { ok: false, reason: `Token is missing required scope(s): ${missing.join(", ")}.` };
+  }
+
+  const extra = scopes.filter((s) => !required.has(s));
+  if (extra.length > 0) {
+    return {
+      ok: false,
+      reason: `Token has more permissions than needed. Please create a new token with only \`repo\` and \`read:org\`. Extra scopes: ${extra.join(", ")}.`,
+    };
+  }
+
+  return { ok: true };
 }
 
 export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
   if (!settings.pat) {
-    return { prs: [], fetchedAt: new Date().toISOString(), error: "No PAT configured" };
+    return { prs: [], fetchedAt: new Date().toISOString(), error: null, unconfigured: true };
   }
 
   const client = getGraphqlClient(settings.pat);
 
   try {
-    const myLogin = await getMyLogin(client);
+    const [myLogin, teamResolution] = await Promise.all([
+      getMyLogin(client),
+      resolveTeamMembers(settings.pat, settings.authorTeams ?? []),
+    ]);
 
     // Build source qualifiers (OR within)
     const sourceQuals: Array<{ q: string; label: string }> = [];
@@ -405,6 +502,19 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
     }
     for (const t of settings.teams) {
       sourceQuals.push({ q: `team-review-requested:${t}`, label: `team:${t.split("/")[1] ?? t}` });
+    }
+    const existingTeammates = new Set(settings.teammates.map((a) => a.toLowerCase()));
+    const addedTeamLogins = new Set<string>();
+    for (const team of (settings.authorTeams ?? [])) {
+      const logins = teamResolution.members[team] ?? [];
+      const teamLabel = team.split("/")[1] ?? team;
+      for (const login of logins) {
+        const key = login.toLowerCase();
+        if (!existingTeammates.has(key) && !addedTeamLogins.has(key)) {
+          addedTeamLogins.add(key);
+          sourceQuals.push({ q: `author:${login}`, label: `team:${teamLabel}` });
+        }
+      }
     }
     for (const r of (settings.sourceRepos ?? [])) {
       sourceQuals.push({ q: `repo:${r}`, label: `repo:${r.split("/")[1] ?? r}` });
@@ -427,10 +537,7 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
       scopeQuals.push({ q: `author:${a}`, label: `scope-by:${a}` });
     }
 
-    const ignoreSuffix = (settings.ignoredAuthors ?? [])
-      .map((a) => `-author:${a}`)
-      .join(" ");
-    const base = `is:pr is:open${ignoreSuffix ? ` ${ignoreSuffix}` : ""}`;
+    const base = `is:pr is:open`;
 
     const queryDefs: Array<{ query: string; label: string }> = [];
     if (sourceQuals.length === 0 && scopeQuals.length === 0) {
@@ -463,27 +570,34 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
       }
     }
 
-    // Subtractive pass: ignored repos & ignored PRs
+    // Subtractive pass: ignored repos, ignored PRs, ignored authors
     const ignoredRepoSet = new Set((settings.ignoredRepos ?? []).map((r) => r.toLowerCase()));
-    const ignoredPRSet = new Set(settings.ignoredPRs ?? []);
+    const ignoredPRSet = new Set((settings.ignoredPRs ?? []).map((p) => p.id));
+    const ignoredAuthorSet = new Set((settings.ignoredAuthors ?? []).map((a) => a.toLowerCase()));
     let allPRs = Array.from(byId.values()).filter(
-      (pr) => !ignoredRepoSet.has(pr.repo.toLowerCase()) && !ignoredPRSet.has(pr.id)
+      (pr) =>
+        !ignoredRepoSet.has(pr.repo.toLowerCase()) &&
+        !ignoredPRSet.has(pr.id) &&
+        !ignoredAuthorSet.has(pr.author.toLowerCase())
     );
 
-    // Reuse cached PRs whose updatedAt didn't change — preserves any transient
-    // post-derivation state and matches REST-era behaviour.
-    if (!settings.debugDisableEnrichment) {
-      const previousData = await getCachedData();
-      const prevById = new Map<number, PRData>();
-      for (const pr of previousData?.prs ?? []) prevById.set(pr.id, pr);
-      allPRs = allPRs.map((pr) => {
-        const cached = prevById.get(pr.id);
-        if (cached && cached.updatedAt === pr.updatedAt) {
-          return { ...cached, matchedSources: pr.matchedSources };
-        }
-        return pr;
-      });
-    }
+    // Reuse cached PRs whose updatedAt didn't change — preserves transient state.
+    const previousData = await getCachedData();
+    const prevById = new Map<number, PRData>();
+    for (const pr of previousData?.prs ?? []) prevById.set(pr.id, pr);
+    allPRs = allPRs.map((pr) => {
+      const cached = prevById.get(pr.id);
+      if (cached && cached.updatedAt === pr.updatedAt) {
+        return {
+          ...cached,
+          matchedSources: pr.matchedSources,
+          isReadyToMerge: pr.isReadyToMerge,
+          needsAttention: pr.needsAttention,
+          attentionReasons: pr.attentionReasons,
+        };
+      }
+      return pr;
+    });
 
     // Client-side scope filter — only when sources drove the queries
     const scopeOrgsLower = settings.orgs.map((o) => o.toLowerCase());
@@ -515,8 +629,8 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
     );
 
     prs.sort((a, b) => {
-      const aScore = needsAction(a) ? 0 : 1;
-      const bScore = needsAction(b) ? 0 : 1;
+      const aScore = sortBucket(a);
+      const bScore = sortBucket(b);
       if (aScore !== bScore) return aScore - bScore;
       return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
     });
@@ -531,7 +645,8 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
       warning = `GitHub GraphQL rate limit low (${minRemaining} points remaining)`;
     }
 
-    return { prs, fetchedAt: new Date().toISOString(), error: warning };
+    const teamErrors = Object.keys(teamResolution.errors).length > 0 ? teamResolution.errors : undefined;
+    return { prs, fetchedAt: new Date().toISOString(), error: warning, teamErrors };
   } catch (err) {
     return {
       prs: [],
@@ -542,6 +657,13 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
 }
 
 export function needsAction(pr: PRData): boolean {
-  if (pr.isMine) return false;
+  if (pr.isDraft) return false;
+  if (pr.isMine) return pr.needsAttention;
   return pr.myReviewState === null || pr.hasNewCommits;
+}
+
+function sortBucket(pr: PRData): number {
+  if (pr.isMine && pr.needsAttention) return 0;
+  if (!pr.isMine && needsAction(pr)) return 1;
+  return 2;
 }

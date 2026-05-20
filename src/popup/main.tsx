@@ -2,13 +2,14 @@ import React from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App";
+import { getSettings } from "../lib/storage";
+import { isUnlocked } from "../lib/vault";
 import "./index.css";
 
 if (new URLSearchParams(window.location.search).get("mode") === "sidebar") {
   document.body.setAttribute("data-mode", "sidebar");
 }
 
-// Theme — load from settings synchronously via chrome.storage.sync, with system fallback
 function applyTheme(theme: "auto" | "dark" | "light") {
   const resolved =
     theme === "auto"
@@ -27,17 +28,25 @@ const onSystemChange = () => {
 };
 mql.addEventListener("change", onSystemChange);
 
-chrome.storage.sync.get("settings").then((r) => {
-  currentTheme = r.settings?.theme ?? "auto";
-  applyTheme(currentTheme);
-});
+// Apply system default immediately; settings are encrypted and may not be readable yet.
+applyTheme("auto");
+
+async function loadThemeFromVault() {
+  if (!(await isUnlocked())) return;
+  try {
+    const s = await getSettings();
+    currentTheme = s.theme ?? "auto";
+    applyTheme(currentTheme);
+  } catch {
+    // Locked or missing — keep system default
+  }
+}
+
+loadThemeFromVault();
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "sync" && changes.settings) {
-    const next = changes.settings.newValue?.theme ?? "auto";
-    currentTheme = next;
-    applyTheme(next);
-  }
+  if (area === "local" && changes.vault) loadThemeFromVault();
+  if (area === "session" && changes.vaultKey) loadThemeFromVault();
 });
 
 const queryClient = new QueryClient({

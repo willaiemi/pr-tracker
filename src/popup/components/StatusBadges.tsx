@@ -25,14 +25,37 @@ export function MyReviewBadge({ state }: { state: ReviewState | null }) {
   );
 }
 
-export function NewCommitsBadge({ count }: { count: number }) {
-  if (count === 0) return null;
+export function NeedsAttentionBadge({ reasons }: { reasons: string[] }) {
+  const title = reasons.join(" • ");
+  return (
+    <span
+      title={title}
+      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs bg-[var(--danger-bg)] text-[var(--danger)]"
+    >
+      <span className="w-1.5 h-1.5 rounded-full bg-[var(--danger)] inline-block" />
+      Needs attention
+    </span>
+  );
+}
+
+export function ReadyToMergeBadge() {
+  return (
+    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs bg-[var(--success-bg)] text-[var(--success)]">
+      <svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor">
+        <path d="M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.75.75 0 0 1 1.06-1.06L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z" />
+      </svg>
+      Ready to merge
+    </span>
+  );
+}
+
+export function NewCommitsBadge() {
   return (
     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs bg-[var(--neutral-bg)] text-[var(--warning)]">
       <svg width="10" height="10" viewBox="0 0 16 16" fill="currentColor">
         <path d="M8 2a.75.75 0 0 1 .75.75v4.5h4.5a.75.75 0 0 1 0 1.5h-4.5v4.5a.75.75 0 0 1-1.5 0v-4.5h-4.5a.75.75 0 0 1 0-1.5h4.5v-4.5A.75.75 0 0 1 8 2Z" />
       </svg>
-      {count} new {count === 1 ? "commit" : "commits"}
+      New commits
     </span>
   );
 }

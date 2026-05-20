@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PRData } from "../../lib/types";
 import {
   MyReviewBadge,
@@ -6,6 +6,8 @@ import {
   ApprovalsBadge,
   CIBadge,
   MergeabilityBadge,
+  NeedsAttentionBadge,
+  ReadyToMergeBadge,
 } from "./StatusBadges";
 
 function timeAgo(isoDate: string | undefined | null): string {
@@ -24,12 +26,44 @@ export default function PRRow({
   pr,
   onHideRepo,
   onHidePR,
+  onHideAuthor,
+  onSnoozePR,
+  onUnsnoozePR,
+  isSnoozedView,
 }: {
   pr: PRData;
   onHideRepo: (repo: string) => void;
   onHidePR: (id: number) => void;
+  onHideAuthor: (author: string) => void;
+  onSnoozePR: (pr: PRData) => void;
+  onUnsnoozePR: (id: number) => void;
+  isSnoozedView: boolean;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [contextPos, setContextPos] = useState<{ x: number; y: number } | null>(null);
+  const dotsMenuRef = useRef<HTMLDivElement>(null);
+  const contextMenuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen && !contextPos) return;
+    function handleDown(e: MouseEvent) {
+      if (menuOpen && dotsMenuRef.current && !dotsMenuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+      if (contextPos && contextMenuRef.current && !contextMenuRef.current.contains(e.target as Node)) {
+        setContextPos(null);
+      }
+    }
+    function handleKey(e: KeyboardEvent) {
+      if (e.key === "Escape") { setMenuOpen(false); setContextPos(null); }
+    }
+    document.addEventListener("mousedown", handleDown);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleDown);
+      document.removeEventListener("keydown", handleKey);
+    };
+  }, [menuOpen, contextPos]);
 
   function stopAndRun(e: React.MouseEvent, fn: () => void) {
     e.preventDefault();
@@ -38,7 +72,19 @@ export default function PRRow({
   }
 
   return (
-    <div className="relative group">
+    <div
+      className="relative group"
+      onContextMenu={(e) => {
+        e.preventDefault();
+        setMenuOpen(false);
+        // Clamp to viewport so the menu doesn't overflow
+        const menuW = 200;
+        const menuH = 170;
+        const x = Math.min(e.clientX, window.innerWidth - menuW);
+        const y = Math.min(e.clientY, window.innerHeight - menuH);
+        setContextPos({ x, y });
+      }}
+    >
       <a
         href={pr.url}
         target="_blank"
@@ -51,7 +97,9 @@ export default function PRRow({
       >
         {/* Top row: repo + number + draft + CI + merge + time */}
         <div className="flex items-center gap-2">
-          <span className="text-[var(--text-secondary)] text-xs font-mono">{pr.repo}#{pr.number}</span>
+          <span className="text-[var(--text-secondary)] text-xs font-mono">
+            {pr.repo}#{pr.number}
+          </span>
           {pr.isDraft && (
             <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] uppercase tracking-wide bg-[var(--neutral-bg)] text-[var(--text-secondary)] border border-[var(--border-default)]">
               Draft
@@ -71,19 +119,32 @@ export default function PRRow({
             alt={pr.author}
             className="w-4 h-4 rounded-full mt-0.5 flex-shrink-0"
           />
-          <span className="text-[var(--text-primary)] text-sm leading-snug line-clamp-2">{pr.title}</span>
+          <span className="text-[var(--text-primary)] text-sm leading-snug line-clamp-2">
+            {pr.title}
+          </span>
         </div>
 
         {/* Status row: review/approvals badges + diff */}
         <div className="flex items-center gap-1.5 flex-wrap">
           {pr.isMine ? (
-            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs bg-[var(--neutral-bg)] text-[var(--text-secondary)]">
-              Your PR
-            </span>
-          ) : (
+            <>
+              {(() => {
+                const urgent = (pr.attentionReasons ?? []).filter(
+                  (r) => r !== "Ready to merge",
+                );
+                return urgent.length > 0 ? (
+                  <NeedsAttentionBadge reasons={urgent} />
+                ) : null;
+              })()}
+              {pr.isReadyToMerge && <ReadyToMergeBadge />}
+              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs bg-[var(--neutral-bg)] text-[var(--text-secondary)]">
+                Your PR
+              </span>
+            </>
+          ) : pr.isDraft && pr.myReviewState === null ? null : (
             <MyReviewBadge state={pr.myReviewState} />
           )}
-          {pr.hasNewCommits && <NewCommitsBadge count={pr.newCommitCount} />}
+          {!pr.isMine && pr.hasNewCommits && <NewCommitsBadge />}
           <ApprovalsBadge count={pr.approvalCount} approvers={pr.approvers} />
           <span className="ml-auto flex items-center gap-1 text-xs">
             <span className="text-[var(--success)]">+{pr.additions}</span>
@@ -106,34 +167,113 @@ export default function PRRow({
         )}
       </a>
 
-      {/* Hide menu — appears on hover */}
-      <div className="absolute right-2 top-2 hidden group-hover:flex items-center">
+      {/* Three-dots menu — appears on hover */}
+      <div
+        ref={dotsMenuRef}
+        className="absolute right-2 top-2 hidden group-hover:flex items-center"
+      >
         <button
-          onClick={(e) => stopAndRun(e, () => setMenuOpen((v) => !v))}
+          onClick={(e) => stopAndRun(e, () => { setContextPos(null); setMenuOpen((v) => !v); })}
           className="p-1 rounded text-[var(--text-placeholder)] hover:text-[var(--text-secondary)] bg-[var(--bg-canvas)] border border-[var(--border-default)] leading-none"
-          title="Hide options"
+          title="Options"
         >
           <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
             <path d="M8 9a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM1.5 9a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Zm13 0a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Z" />
           </svg>
         </button>
         {menuOpen && (
-          <div className="absolute right-0 top-6 z-10 flex flex-col bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-md shadow-lg overflow-hidden text-xs">
-            <button
-              onClick={(e) => stopAndRun(e, () => { onHidePR(pr.id); setMenuOpen(false); })}
-              className="px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] whitespace-nowrap"
-            >
-              Hide this PR
-            </button>
-            <button
-              onClick={(e) => stopAndRun(e, () => { onHideRepo(pr.repo); setMenuOpen(false); })}
-              className="px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] whitespace-nowrap"
-            >
-              Hide all from {pr.repo.split("/")[1]}
-            </button>
+          <div className="absolute right-0 top-6 z-10 bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-md shadow-lg overflow-hidden text-xs">
+            <RowMenuItems
+              pr={pr}
+              isSnoozedView={isSnoozedView}
+              onHidePR={() => { onHidePR(pr.id); setMenuOpen(false); }}
+              onHideAuthor={() => { onHideAuthor(pr.author); setMenuOpen(false); }}
+              onHideRepo={() => { onHideRepo(pr.repo); setMenuOpen(false); }}
+              onSnooze={() => { onSnoozePR(pr); setMenuOpen(false); }}
+              onUnsnooze={() => { onUnsnoozePR(pr.id); setMenuOpen(false); }}
+            />
           </div>
         )}
       </div>
+
+      {/* Context menu — appears on right-click, positioned at cursor */}
+      {contextPos && (
+        <div
+          ref={contextMenuRef}
+          style={{ position: "fixed", left: contextPos.x, top: contextPos.y, zIndex: 50 }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex flex-col bg-[var(--bg-elevated)] border border-[var(--border-default)] rounded-md shadow-lg overflow-hidden text-xs">
+            <button
+              onClick={() => { chrome.tabs.create({ url: pr.url }); setContextPos(null); }}
+              className="px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] whitespace-nowrap"
+            >
+              Open Link in New Tab
+            </button>
+            <button
+              onClick={() => { chrome.windows.create({ url: pr.url, type: "normal" }); setContextPos(null); }}
+              className="px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] whitespace-nowrap"
+            >
+              Open Link in New Window
+            </button>
+            <div className="border-t border-[var(--border-default)] my-0.5" />
+            <RowMenuItems
+              pr={pr}
+              isSnoozedView={isSnoozedView}
+              onHidePR={() => { onHidePR(pr.id); setContextPos(null); }}
+              onHideAuthor={() => { onHideAuthor(pr.author); setContextPos(null); }}
+              onHideRepo={() => { onHideRepo(pr.repo); setContextPos(null); }}
+              onSnooze={() => { onSnoozePR(pr); setContextPos(null); }}
+              onUnsnooze={() => { onUnsnoozePR(pr.id); setContextPos(null); }}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RowMenuItems({
+  pr,
+  isSnoozedView,
+  onHidePR,
+  onHideAuthor,
+  onHideRepo,
+  onSnooze,
+  onUnsnooze,
+}: {
+  pr: PRData;
+  isSnoozedView: boolean;
+  onHidePR: () => void;
+  onHideAuthor: () => void;
+  onHideRepo: () => void;
+  onSnooze: () => void;
+  onUnsnooze: () => void;
+}) {
+  const itemCls = "px-3 py-1.5 text-left text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] whitespace-nowrap";
+  return (
+    <div className="flex flex-col">
+      {isSnoozedView ? (
+        <button onClick={onUnsnooze} className={itemCls}>
+          Unsnooze
+        </button>
+      ) : (
+        <button onClick={onSnooze} className={itemCls}>
+          Snooze until next update
+        </button>
+      )}
+      <div className="border-t border-[var(--border-default)] my-0.5" />
+      <button onClick={onHidePR} className={itemCls}>
+        Hide this PR
+      </button>
+      {!pr.isMine && (
+        <button onClick={onHideAuthor} className={itemCls}>
+          Hide all from @{pr.author}
+        </button>
+      )}
+      <button onClick={onHideRepo} className={itemCls}>
+        Hide all from {pr.repo.split("/")[1]}
+      </button>
     </div>
   );
 }

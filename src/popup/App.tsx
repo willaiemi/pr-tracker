@@ -3,11 +3,47 @@ import { useQuery } from "@tanstack/react-query";
 import { getCachedData, getSettings, saveSettings } from "../lib/storage";
 import { needsAction } from "../lib/queries";
 import { DEFAULT_SETTINGS } from "../lib/types";
-import type { Settings } from "../lib/types";
+import type { PRData, Settings } from "../lib/types";
+import { isVaultPresent, isUnlocked } from "../lib/vault";
 import PRRow from "./components/PRRow";
 import SettingsView from "./components/SettingsView";
+import SetupScreen from "./components/SetupScreen";
+import UnlockScreen from "./components/UnlockScreen";
+
+type VaultState = "loading" | "missing" | "locked" | "unlocked";
 
 export default function App() {
+  const [vaultState, setVaultState] = useState<VaultState>("loading");
+
+  useEffect(() => {
+    async function check() {
+      const present = await isVaultPresent();
+      if (!present) {
+        setVaultState("missing");
+        return;
+      }
+      const unlocked = await isUnlocked();
+      setVaultState(unlocked ? "unlocked" : "locked");
+    }
+    check();
+    const listener = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (area === "local" && changes.vault) check();
+      if (area === "session" && changes.vaultKey) check();
+    };
+    chrome.storage.onChanged.addListener(listener);
+    return () => chrome.storage.onChanged.removeListener(listener);
+  }, []);
+
+  if (vaultState === "loading") {
+    return <div className="flex items-center justify-center min-h-[400px] text-[var(--text-secondary)] text-sm">Loading…</div>;
+  }
+  if (vaultState === "missing") return <SetupScreen />;
+  if (vaultState === "locked") return <UnlockScreen />;
+
+  return <UnlockedApp />;
+}
+
+function UnlockedApp() {
   const { data, isLoading, refetch } = useQuery({
     queryKey: ["prs"],
     queryFn: getCachedData,
@@ -16,8 +52,10 @@ export default function App() {
   const [syncing, setSyncing] = useState(false);
   const [view, setView] = useState<"prs" | "settings">("prs");
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
-  // Quick filter — not persisted, resets on popup close
+  // Quick filters — not persisted, reset on popup close
   const [filterNeedsAction, setFilterNeedsAction] = useState(false);
+  const [filterMyPRs, setFilterMyPRs] = useState(false);
+  const [filterSnoozed, setFilterSnoozed] = useState(false);
   // Tick once per second to make the "Xs ago" counter live
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -31,8 +69,10 @@ export default function App() {
 
   useEffect(() => {
     chrome.storage.local.get("syncing").then((r) => setSyncing(!!r.syncing));
-    // Only auto-refresh on popup open if the cache is older than 60s; saves rate-limit budget
+    // Only auto-refresh on popup open if the cache is older than 60s; saves rate-limit budget.
+    // Skip entirely if no token is configured — there's nothing to fetch.
     getCachedData().then((cached) => {
+      if (cached?.unconfigured) return;
       const fetchedAt = cached?.fetchedAt ? new Date(cached.fetchedAt).getTime() : 0;
       if (Date.now() - fetchedAt > 60_000) {
         chrome.runtime.sendMessage({ type: "REFRESH" });
@@ -41,7 +81,7 @@ export default function App() {
     const listener = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
       if (area !== "local") return;
       if (changes.syncing) setSyncing(!!changes.syncing.newValue);
-      if (changes.cachedData) refetch();
+      if (changes.vault) refetch();
     };
     chrome.storage.onChanged.addListener(listener);
     return () => chrome.storage.onChanged.removeListener(listener);
@@ -54,17 +94,60 @@ export default function App() {
     const next = { ...current, ignoredRepos: [...(current.ignoredRepos ?? []), repo] };
     await saveSettings(next);
     setSettings(next);
-    chrome.runtime.sendMessage({ type: "REFRESH" });
+  }
+
+  async function handleHideAuthor(author: string) {
+    const current = await getSettings();
+    const already = (current.ignoredAuthors ?? []).map((a) => a.toLowerCase());
+    if (already.includes(author.toLowerCase())) return;
+    const next = { ...current, ignoredAuthors: [...(current.ignoredAuthors ?? []), author] };
+    await saveSettings(next);
+    setSettings(next);
   }
 
   async function handleHidePR(id: number) {
+    const pr = (data?.prs ?? []).find((p) => p.id === id);
+    if (!pr) return;
     const current = await getSettings();
     const already = current.ignoredPRs ?? [];
-    if (already.includes(id)) return;
-    const next = { ...current, ignoredPRs: [...already, id] };
+    if (already.some((p) => p.id === id)) return;
+    const entry = {
+      id,
+      nodeId: pr.nodeId,
+      repo: pr.repo,
+      number: pr.number,
+      title: pr.title,
+      ignoredAt: new Date().toISOString(),
+    };
+    const next = { ...current, ignoredPRs: [...already, entry] };
     await saveSettings(next);
     setSettings(next);
-    chrome.runtime.sendMessage({ type: "REFRESH" });
+  }
+
+  async function handleSnoozePR(pr: PRData) {
+    const current = await getSettings();
+    const already = current.snoozedPRs ?? [];
+    if (already.some((p) => p.id === pr.id)) return;
+    const entry = {
+      id: pr.id,
+      nodeId: pr.nodeId,
+      repo: pr.repo,
+      number: pr.number,
+      title: pr.title,
+      snoozedAt: new Date().toISOString(),
+      snoozedAtUpdatedAt: pr.updatedAt,
+    };
+    const next = { ...current, snoozedPRs: [...already, entry] };
+    await saveSettings(next);
+    setSettings(next);
+  }
+
+  async function handleUnsnoozePR(id: number) {
+    const current = await getSettings();
+    const next = { ...current, snoozedPRs: (current.snoozedPRs ?? []).filter((p) => p.id !== id) };
+    await saveSettings(next);
+    setSettings(next);
+    if ((next.snoozedPRs ?? []).length === 0) setFilterSnoozed(false);
   }
 
   async function toggleShowDrafts() {
@@ -76,20 +159,27 @@ export default function App() {
   }
 
   const ignoredRepoSet = new Set((settings.ignoredRepos ?? []).map((r) => r.toLowerCase()));
-  const ignoredPRSet = new Set(settings.ignoredPRs ?? []);
+  const ignoredPRSet = new Set((settings.ignoredPRs ?? []).map((p) => p.id));
   const ignoredAuthorSet = new Set((settings.ignoredAuthors ?? []).map((a) => a.toLowerCase()));
+  const snoozedIdSet = new Set((settings.snoozedPRs ?? []).map((p) => p.id));
   const cutoff = Date.now() - settings.freshnessFilterDays * 24 * 60 * 60 * 1000;
   const allPRs = data?.prs ?? [];
+  const snoozedCount = (settings.snoozedPRs ?? []).length;
 
   // Filter at render time so hiding and quick-filter changes take effect immediately
   const prs = allPRs.filter((pr) => {
     if (ignoredRepoSet.has(pr.repo.toLowerCase())) return false;
     if (ignoredPRSet.has(pr.id)) return false;
     if (ignoredAuthorSet.has(pr.author.toLowerCase())) return false;
+    if (filterSnoozed) {
+      return snoozedIdSet.has(pr.id);
+    }
+    if (snoozedIdSet.has(pr.id)) return false;
     if (!settings.showDrafts && pr.isDraft) return false;
     const updated = new Date(pr.updatedAt).getTime();
     if (!isNaN(updated) && updated < cutoff) return false;
     if (filterNeedsAction && !needsAction(pr)) return false;
+    if (filterMyPRs && !pr.isMine) return false;
     return true;
   });
 
@@ -97,6 +187,7 @@ export default function App() {
     if (ignoredRepoSet.has(pr.repo.toLowerCase())) return false;
     if (ignoredPRSet.has(pr.id)) return false;
     if (ignoredAuthorSet.has(pr.author.toLowerCase())) return false;
+    if (snoozedIdSet.has(pr.id)) return false;
     return needsAction(pr);
   }).length;
 
@@ -112,6 +203,7 @@ export default function App() {
   }
 
   const showDrafts = !!settings.showDrafts;
+  const unconfigured = !!data?.unconfigured;
 
   const isSidebar = typeof document !== "undefined" && document.body.getAttribute("data-mode") === "sidebar";
   return (
@@ -143,23 +235,25 @@ export default function App() {
         </div>
         {view === "prs" && (
           <div className="flex items-center gap-2">
-            {elapsed !== null && (
+            {!unconfigured && elapsed !== null && (
               <span className="text-[var(--text-secondary)] text-xs tabular-nums">
                 {formatElapsed(elapsed)}
               </span>
             )}
-            <button
-              onClick={() => chrome.runtime.sendMessage({ type: "REFRESH" })}
-              className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors p-1 rounded"
-              title="Refresh"
-            >
-              <svg
-                width="14" height="14" viewBox="0 0 16 16" fill="currentColor"
-                className={syncing ? "animate-spin [animation-direction:reverse]" : ""}
+            {!unconfigured && (
+              <button
+                onClick={() => chrome.runtime.sendMessage({ type: "REFRESH" })}
+                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors p-1 rounded"
+                title="Refresh"
               >
-                <path d="M1.705 8.005a.75.75 0 0 1 .834.656 5.5 5.5 0 0 0 9.592 2.97l-1.204-1.204a.25.25 0 0 1 .177-.427h3.646a.25.25 0 0 1 .25.25l.001 3.646a.25.25 0 0 1-.427.177l-1.38-1.38A7.002 7.002 0 0 1 1.05 8.84a.75.75 0 0 1 .656-.834ZM8 2.5a5.487 5.487 0 0 0-4.131 1.869l1.204 1.204A.25.25 0 0 1 4.896 6H1.25A.25.25 0 0 1 1 5.75V2.104a.25.25 0 0 1 .427-.177l1.38 1.38A7.002 7.002 0 0 1 14.95 7.16a.75.75 0 0 1-1.49.178A5.5 5.5 0 0 0 8 2.5Z" />
-              </svg>
-            </button>
+                <svg
+                  width="14" height="14" viewBox="0 0 16 16" fill="currentColor"
+                  className={syncing ? "animate-spin [animation-direction:reverse]" : ""}
+                >
+                  <path d="M1.705 8.005a.75.75 0 0 1 .834.656 5.5 5.5 0 0 0 9.592 2.97l-1.204-1.204a.25.25 0 0 1 .177-.427h3.646a.25.25 0 0 1 .25.25l.001 3.646a.25.25 0 0 1-.427.177l-1.38-1.38A7.002 7.002 0 0 1 1.05 8.84a.75.75 0 0 1 .656-.834ZM8 2.5a5.487 5.487 0 0 0-4.131 1.869l1.204 1.204A.25.25 0 0 1 4.896 6H1.25A.25.25 0 0 1 1 5.75V2.104a.25.25 0 0 1 .427-.177l1.38 1.38A7.002 7.002 0 0 1 14.95 7.16a.75.75 0 0 1-1.49.178A5.5 5.5 0 0 0 8 2.5Z" />
+                </svg>
+              </button>
+            )}
             <button
               onClick={() => setView("settings")}
               className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors p-1 rounded"
@@ -173,11 +267,11 @@ export default function App() {
         )}
       </div>
 
-      {/* Quick filter bar — only shown in PR list view */}
-      {view === "prs" && (
+      {/* Quick filter bar — only shown in PR list view with a configured token */}
+      {view === "prs" && !unconfigured && (
         <div className="flex items-center gap-1.5 px-3 py-1.5 border-b border-[var(--bg-subtle)] bg-[var(--bg-canvas)]">
           <button
-            onClick={() => setFilterNeedsAction((v) => !v)}
+            onClick={() => { setFilterNeedsAction((v) => !v); setFilterSnoozed(false); }}
             className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border transition-colors ${
               filterNeedsAction
                 ? "bg-[var(--warning)]/10 border-[var(--warning)] text-[var(--warning)]"
@@ -198,6 +292,36 @@ export default function App() {
           >
             {showDrafts ? "Drafts on" : "Drafts"}
           </button>
+          {settings.includeOwnPRs && (
+            <button
+              onClick={() => { setFilterMyPRs((v) => !v); setFilterSnoozed(false); }}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border transition-colors ${
+                filterMyPRs
+                  ? "bg-[var(--accent-blue)]/10 border-[var(--accent-blue)] text-[var(--accent-blue)]"
+                  : "bg-transparent border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--text-secondary)]"
+              }`}
+              title="Show only PRs you authored"
+            >
+              {filterMyPRs ? "My PRs only" : "My PRs"}
+            </button>
+          )}
+          {snoozedCount > 0 && (
+            <button
+              onClick={() => {
+                setFilterSnoozed((v) => !v);
+                setFilterNeedsAction(false);
+                setFilterMyPRs(false);
+              }}
+              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium border transition-colors ${
+                filterSnoozed
+                  ? "bg-[var(--accent-blue)]/10 border-[var(--accent-blue)] text-[var(--accent-blue)]"
+                  : "bg-transparent border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--text-secondary)]"
+              }`}
+              title="Show snoozed PRs"
+            >
+              Snoozed · {snoozedCount}
+            </button>
+          )}
         </div>
       )}
 
@@ -205,6 +329,22 @@ export default function App() {
       <div className="overflow-y-auto flex-1 min-h-0">
         {view === "settings" ? (
           <SettingsView />
+        ) : data?.unconfigured ? (
+          <div className="flex flex-col items-center justify-center py-12 px-6 gap-3 text-center">
+            <svg width="36" height="36" viewBox="0 0 16 16" fill="currentColor" className="text-[var(--accent-blue)]">
+              <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z" />
+            </svg>
+            <h2 className="text-base font-semibold text-[var(--text-primary)]">Connect to GitHub</h2>
+            <p className="text-sm text-[var(--text-secondary)] max-w-xs">
+              Add a personal access token to start tracking pull requests.
+            </p>
+            <button
+              onClick={() => setView("settings")}
+              className="mt-1 px-4 py-1.5 bg-[var(--btn-primary)] hover:bg-[var(--btn-primary-hover)] text-white text-sm rounded-md transition-colors"
+            >
+              Open settings
+            </button>
+          </div>
         ) : (
           <>
             {data?.error && (
@@ -232,6 +372,10 @@ export default function App() {
                 pr={pr}
                 onHideRepo={handleHideRepo}
                 onHidePR={handleHidePR}
+                onHideAuthor={handleHideAuthor}
+                onSnoozePR={handleSnoozePR}
+                onUnsnoozePR={handleUnsnoozePR}
+                isSnoozedView={filterSnoozed}
               />
             ))}
           </>

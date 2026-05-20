@@ -1,10 +1,12 @@
 import { useState, useEffect, useRef } from "react";
 import type { Settings } from "../../lib/types";
 import { DEFAULT_SETTINGS } from "../../lib/types";
-import { getSettings, saveSettings, setAuthenticatedUser, getCachedData, getAuthenticatedUser } from "../../lib/storage";
+import { getSettings, saveSettings, setAuthenticatedUser, getCachedData } from "../../lib/storage";
 import { getGraphqlClient } from "../../lib/github";
-import { buildQueryPreview } from "../../lib/queries";
+import { validateTokenScopes } from "../../lib/queries";
 import type { CachedData } from "../../lib/types";
+import { getTeamMemberCache } from "../../lib/teamMembers";
+import type { TeamCache } from "../../lib/teamMembers";
 
 function TagList({
   label,
@@ -70,6 +72,45 @@ function TagList({
   );
 }
 
+function NumberStepper({
+  value,
+  min,
+  max,
+  onChange,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  onChange: (v: number) => void;
+}) {
+  const clamp = (n: number) => Math.min(max, Math.max(min, n));
+  const dec = () => onChange(clamp(value - 1));
+  const inc = () => onChange(clamp(value + 1));
+  const btn =
+    "w-7 h-7 flex items-center justify-center rounded-md border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--text-secondary)] disabled:opacity-40 disabled:cursor-not-allowed leading-none";
+  return (
+    <div className="inline-flex items-center gap-1">
+      <button type="button" onClick={dec} disabled={value <= min} className={btn} aria-label="Decrease">
+        −
+      </button>
+      <input
+        type="number"
+        min={min}
+        max={max}
+        value={value}
+        onChange={(e) => {
+          const n = Number(e.target.value);
+          if (Number.isFinite(n)) onChange(clamp(n));
+        }}
+        className="no-spinner w-12 bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded-md px-2 py-1 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-blue)] text-center tabular-nums"
+      />
+      <button type="button" onClick={inc} disabled={value >= max} className={btn} aria-label="Increase">
+        +
+      </button>
+    </div>
+  );
+}
+
 function Toggle({
   label,
   description,
@@ -114,7 +155,11 @@ export default function SettingsView() {
   const [testStatus, setTestStatus] = useState<"idle" | "loading" | "ok" | "error">("idle");
   const [testMessage, setTestMessage] = useState("");
   const [cachedData, setCachedData] = useState<CachedData | null>(null);
-  const [myLogin, setMyLogin] = useState("");
+  const [teamCache, setTeamCache] = useState<TeamCache>({});
+  const [refreshingTeams, setRefreshingTeams] = useState(false);
+  const [showAllHidden, setShowAllHidden] = useState(false);
+  const [cleaningUp, setCleaningUp] = useState(false);
+  const [cleanupMessage, setCleanupMessage] = useState<string | null>(null);
   const initialLoad = useRef(true);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -129,7 +174,20 @@ export default function SettingsView() {
       });
     });
     getCachedData().then(setCachedData);
-    getAuthenticatedUser().then((l) => setMyLogin(l ?? ""));
+    getTeamMemberCache().then(setTeamCache);
+
+    const listener = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
+      if (area !== "local") return;
+      if (changes.vault) {
+        getCachedData().then((d) => {
+          setCachedData(d);
+          setRefreshingTeams(false);
+        });
+        getTeamMemberCache().then(setTeamCache);
+      }
+    };
+    chrome.storage.onChanged.addListener(listener);
+    return () => chrome.storage.onChanged.removeListener(listener);
   }, []);
 
   // Auto-save settings, debounced
@@ -154,6 +212,12 @@ export default function SettingsView() {
       const data = await client<{ viewer: { login: string } }>(
         `query { viewer { login } }`
       );
+      const scopeCheck = await validateTokenScopes(token);
+      if (!scopeCheck.ok) {
+        setTestStatus("error");
+        setTestMessage(scopeCheck.reason);
+        return;
+      }
       await setAuthenticatedUser(data.viewer.login);
       const next = { ...settings, pat: token };
       await saveSettings(next);
@@ -182,6 +246,7 @@ export default function SettingsView() {
   type StringListKey =
     | "teammates"
     | "teams"
+    | "authorTeams"
     | "sourceRepos"
     | "sourceOrgs"
     | "orgs"
@@ -200,7 +265,52 @@ export default function SettingsView() {
   }
 
   function removeIgnoredPR(id: number) {
-    updateField("ignoredPRs", (settings.ignoredPRs ?? []).filter((v) => v !== id));
+    updateField("ignoredPRs", (settings.ignoredPRs ?? []).filter((v) => v.id !== id));
+  }
+
+  async function cleanupClosedHidden() {
+    const list = settings.ignoredPRs ?? [];
+    if (list.length === 0 || !settings.pat) return;
+    setCleaningUp(true);
+    setCleanupMessage(null);
+    try {
+      const client = getGraphqlClient(settings.pat);
+      const ids = list.map((p) => p.nodeId);
+      const survivors = new Map<number, typeof list[number]>();
+      const BATCH = 100;
+      for (let i = 0; i < ids.length; i += BATCH) {
+        const batch = ids.slice(i, i + BATCH);
+        const data = await client<{
+          nodes: Array<
+            | { __typename: "PullRequest"; databaseId: number | null; state: string; title: string }
+            | null
+          >;
+        }>(
+          `query($ids: [ID!]!) {
+            nodes(ids: $ids) {
+              __typename
+              ... on PullRequest { databaseId state title }
+            }
+          }`,
+          { ids: batch }
+        );
+        const sourceBatch = list.slice(i, i + BATCH);
+        data.nodes.forEach((n, idx) => {
+          const original = sourceBatch[idx];
+          if (!n || n.__typename !== "PullRequest" || n.databaseId == null) return;
+          if (n.state !== "OPEN") return;
+          survivors.set(original.id, { ...original, title: n.title });
+        });
+      }
+      const next = list.filter((p) => survivors.has(p.id)).map((p) => survivors.get(p.id)!);
+      const removed = list.length - next.length;
+      updateField("ignoredPRs", next);
+      setCleanupMessage(removed === 0 ? "All hidden PRs are still open." : `Removed ${removed} closed PR${removed === 1 ? "" : "s"}.`);
+    } catch (err) {
+      setCleanupMessage(`Cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setCleaningUp(false);
+    }
   }
 
   const hasAnySources =
@@ -208,6 +318,7 @@ export default function SettingsView() {
     settings.includeOwnPRs ||
     settings.teammates.length > 0 ||
     settings.teams.length > 0 ||
+    (settings.authorTeams ?? []).length > 0 ||
     (settings.sourceRepos ?? []).length > 0 ||
     (settings.sourceOrgs ?? []).length > 0;
 
@@ -243,9 +354,9 @@ export default function SettingsView() {
           <div className="flex flex-col gap-3">
             <div>
               <p className="text-xs text-[var(--text-secondary)] mb-2">
-                Required scopes:{" "}
+                Required scopes (exact match):{" "}
                 <code className="text-[var(--accent-blue-link)]">repo</code>,{" "}
-                <code className="text-[var(--accent-blue-link)]">read:org</code>
+                <code className="text-[var(--accent-blue-link)]">read:org</code>. Tokens with extra scopes will be rejected for your security.
               </p>
               <a
                 href={TOKEN_URL}
@@ -317,6 +428,55 @@ export default function SettingsView() {
           onAdd={(v) => addToList("teammates", v)}
           onRemove={(v) => removeFromList("teammates", v)}
         />
+
+        <div className="flex flex-col gap-1.5">
+          <TagList
+            label="Authored by team"
+            description="Include PRs by any member of this team (requires read:org)"
+            placeholder="org/team-slug"
+            items={settings.authorTeams ?? []}
+            onAdd={(v) => addToList("authorTeams", v)}
+            onRemove={(v) => removeFromList("authorTeams", v)}
+          />
+          {(settings.authorTeams ?? []).length > 0 && (
+            <div className="flex flex-col gap-1">
+              <button
+                onClick={() => {
+                  setRefreshingTeams(true);
+                  chrome.runtime.sendMessage({ type: "REFRESH_TEAM_MEMBERS" });
+                }}
+                disabled={refreshingTeams}
+                className="self-start px-2 py-1 text-xs border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-muted)] rounded-md transition-colors disabled:opacity-50"
+                title="Refresh team membership (cached 24h)"
+              >
+                {refreshingTeams ? "Refreshing…" : "Refresh members"}
+              </button>
+              {(settings.authorTeams ?? []).map((team) => {
+                const entry = teamCache[team];
+                const err = cachedData?.teamErrors?.[team];
+                if (err) {
+                  return (
+                    <p key={team} className="text-xs text-[var(--danger)]">
+                      <span className="font-medium">{team}:</span> {err}
+                    </p>
+                  );
+                }
+                if (entry) {
+                  return (
+                    <p key={team} className="text-xs text-[var(--text-secondary)]">
+                      <span className="font-medium">{team}:</span> {entry.logins.length} member{entry.logins.length !== 1 ? "s" : ""} resolved
+                    </p>
+                  );
+                }
+                return (
+                  <p key={team} className="text-xs text-[var(--text-secondary)]">
+                    <span className="font-medium">{team}:</span> not yet resolved — click Refresh members
+                  </p>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
         <TagList
           label="Team review requested"
@@ -432,31 +592,68 @@ export default function SettingsView() {
           onRemove={(v) => removeFromList("ignoredAuthors", v)}
         />
 
-        {(settings.ignoredPRs ?? []).length > 0 && (
-          <div>
-            <label className="block text-sm font-medium text-[var(--text-primary)] mb-1.5">Hidden PRs</label>
-            <div className="flex flex-col gap-1">
-              {(settings.ignoredPRs ?? []).map((id) => {
-                const pr = cachedData?.prs.find((p) => p.id === id);
-                const label = pr ? `${pr.repo}#${pr.number} — ${pr.title}` : `PR #${id}`;
-                return (
-                  <div
-                    key={id}
-                    className="flex items-center justify-between gap-2 bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded px-2 py-1"
-                  >
-                    <span className="text-xs text-[var(--text-secondary)] truncate">{label}</span>
-                    <button
-                      onClick={() => removeIgnoredPR(id)}
-                      className="text-[var(--text-secondary)] hover:text-[var(--danger)] flex-shrink-0 leading-none"
+        {(settings.ignoredPRs ?? []).length > 0 && (() => {
+          const all = [...(settings.ignoredPRs ?? [])].reverse(); // newest first
+          const VISIBLE = 5;
+          const visible = showAllHidden ? all : all.slice(0, VISIBLE);
+          const hiddenCount = all.length - visible.length;
+          return (
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="block text-sm font-medium text-[var(--text-primary)]">
+                  Hidden PRs <span className="text-[var(--text-secondary)] font-normal">({all.length})</span>
+                </label>
+                <button
+                  onClick={cleanupClosedHidden}
+                  disabled={cleaningUp || !settings.pat}
+                  className="text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-40"
+                  title="Remove entries for PRs that are merged or closed"
+                >
+                  {cleaningUp ? "Cleaning…" : "Cleanup closed"}
+                </button>
+              </div>
+              {cleanupMessage && (
+                <p className="text-xs text-[var(--text-secondary)] mb-1.5">{cleanupMessage}</p>
+              )}
+              <div className="flex flex-col gap-1">
+                {visible.map((entry) => {
+                  const pr = cachedData?.prs.find((p) => p.id === entry.id);
+                  const label = `${entry.repo}#${entry.number} — ${pr?.title ?? entry.title}`;
+                  return (
+                    <div
+                      key={entry.id}
+                      className="flex items-center justify-between gap-2 bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded px-2 py-1"
                     >
-                      ×
-                    </button>
-                  </div>
-                );
-              })}
+                      <span className="text-xs text-[var(--text-secondary)] truncate">{label}</span>
+                      <button
+                        onClick={() => removeIgnoredPR(entry.id)}
+                        className="text-[var(--text-secondary)] hover:text-[var(--danger)] flex-shrink-0 leading-none"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+              {hiddenCount > 0 && (
+                <button
+                  onClick={() => setShowAllHidden(true)}
+                  className="mt-1.5 text-xs text-[var(--accent-blue)] hover:underline"
+                >
+                  Show all ({all.length})
+                </button>
+              )}
+              {showAllHidden && all.length > VISIBLE && (
+                <button
+                  onClick={() => setShowAllHidden(false)}
+                  className="mt-1.5 text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  Show less
+                </button>
+              )}
             </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
   );
 
@@ -509,6 +706,12 @@ export default function SettingsView() {
             })}
           </div>
         </div>
+        <Toggle
+          label="Disable toolbar badge"
+          description="Hide the action count on the extension's toolbar icon."
+          checked={!!settings.disableToolbarBadge}
+          onChange={(v) => updateField("disableToolbarBadge", v)}
+        />
       </div>
   );
 
@@ -517,73 +720,29 @@ export default function SettingsView() {
         <h2 className="text-sm font-semibold text-[var(--text-primary)]">Refresh &amp; Filters</h2>
         <div className="flex items-center gap-3">
           <label className="text-sm text-[var(--text-primary)]">Refresh every</label>
-          <input
-            type="number"
+          <NumberStepper
+            value={settings.refreshIntervalMinutes}
             min={1}
             max={60}
-            value={settings.refreshIntervalMinutes}
-            onChange={(e) =>
-              updateField("refreshIntervalMinutes", Math.max(1, Number(e.target.value)))
-            }
-            className="w-16 bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded-md px-2 py-1.5 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-blue)] text-center"
+            onChange={(v) => updateField("refreshIntervalMinutes", v)}
           />
           <label className="text-sm text-[var(--text-primary)]">minute(s)</label>
         </div>
         <div className="flex items-center gap-3">
           <label className="text-sm text-[var(--text-primary)]">Hide PRs not updated in</label>
-          <input
-            type="number"
+          <NumberStepper
+            value={settings.freshnessFilterDays}
             min={1}
             max={365}
-            value={settings.freshnessFilterDays}
-            onChange={(e) =>
-              updateField("freshnessFilterDays", Math.max(1, Number(e.target.value)))
-            }
-            className="w-16 bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded-md px-2 py-1.5 text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent-blue)] text-center"
+            onChange={(v) => updateField("freshnessFilterDays", v)}
           />
           <label className="text-sm text-[var(--text-primary)]">day(s)</label>
         </div>
       </div>
   );
 
-  const queries = buildQueryPreview(settings, myLogin);
-  const debugSection = (
-    <div className="bg-[var(--warning-bg)] border border-[var(--warning)] rounded-lg p-3 flex flex-col gap-3">
-      <h2 className="text-sm font-semibold text-[var(--warning)]">Debug</h2>
-      <Toggle
-        label="Disable enrichment (skip per-PR API calls)"
-        description="Search queries still run, but no pulls.get / reviews / checks calls. Use while iterating on filter settings to avoid rate limits. CI, review state, +/- diff, draft, etc. will be empty until re-enabled."
-        checked={!!settings.debugDisableEnrichment}
-        onChange={(v) => updateField("debugDisableEnrichment", v)}
-      />
-      <div>
-        <label className="block text-xs font-medium text-[var(--text-primary)] mb-1">
-          Active GitHub queries ({queries.length})
-        </label>
-        <p className="text-xs text-[var(--text-secondary)] mb-1.5">
-          Each line is a separate search call. Results are unioned and deduped. If you see queries you didn't expect, check your toggles and source/scope lists.
-        </p>
-        {queries.length === 0 ? (
-          <p className="text-xs text-[var(--text-secondary)] italic">No queries — add a source or scope.</p>
-        ) : (
-          <div className="flex flex-col gap-1">
-            {queries.map((q, i) => (
-              <code
-                key={i}
-                className="text-[10px] bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded px-2 py-1 text-[var(--text-primary)] font-mono break-all"
-              >
-                {q}
-              </code>
-            ))}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-
   return (
     <div className="p-3 flex flex-col gap-4">
-      {debugSection}
       {displaySection}
       {hasToken && refreshSection}
       {hasToken && sourcesSection}
