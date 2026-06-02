@@ -17,6 +17,15 @@ export interface IgnoredPR {
   ignoredAt: string; // ISO timestamp
 }
 
+export interface WatchedPR {
+  id: number; // databaseId — 0 until first successful fetch resolves it
+  nodeId: string; // "" until resolved
+  repo: string; // "owner/repo"
+  number: number;
+  title: string; // "" until resolved
+  addedAt: string; // ISO
+}
+
 export interface Settings {
   pat: string;
   // Sources — expand (OR within)
@@ -38,6 +47,8 @@ export interface Settings {
   ignoredAuthors: string[]; // GitHub usernames / bot names
   // Snoozed — hidden until next update
   snoozedPRs: SnoozedPR[];
+  // Manually watched — cross-repo PRs followed until removed
+  watchedPRs: WatchedPR[];
   // Other
   showDrafts: boolean;
   displayMode: "popup" | "sidebar";
@@ -64,6 +75,7 @@ export const DEFAULT_SETTINGS: Settings = {
   ignoredPRs: [],
   ignoredAuthors: [],
   snoozedPRs: [],
+  watchedPRs: [],
   showDrafts: false,
   displayMode: "popup",
   theme: "auto",
@@ -110,6 +122,9 @@ export interface PRData {
   ciStatus: CIStatus;
   ciTotal: number;
   ciFailed: number;
+
+  state: "OPEN" | "CLOSED" | "MERGED";
+  isInMergeQueue: boolean;
 
   matchedSources: string[]; // which query sources pulled this PR in
   isMine: boolean; // PR authored by the authenticated user

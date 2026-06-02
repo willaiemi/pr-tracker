@@ -1,6 +1,6 @@
 import type { Settings, PRData, CachedData, ReviewState, CIStatus } from "./types";
 import { getGraphqlClient } from "./github";
-import { getAuthenticatedUser, setAuthenticatedUser, getCachedData } from "./storage";
+import { getAuthenticatedUser, setAuthenticatedUser, getCachedData, saveSettings } from "./storage";
 import { resolveTeamMembers } from "./teamMembers";
 
 // ---------- GraphQL response shapes ----------
@@ -46,6 +46,8 @@ interface GqlPullRequest {
   number: number;
   title: string;
   url: string;
+  state: "OPEN" | "CLOSED" | "MERGED";
+  isInMergeQueue: boolean;
   isDraft: boolean;
   createdAt: string;
   updatedAt: string;
@@ -83,6 +85,9 @@ interface GqlPullRequest {
   recentCommits: {
     nodes: Array<{ commit: { oid: string } }> | null;
   } | null;
+  comments: {
+    nodes: Array<{ author: { login: string } | null; createdAt: string }> | null;
+  } | null;
 }
 
 interface GqlSearchResponse {
@@ -92,6 +97,13 @@ interface GqlSearchResponse {
     pageInfo: { hasNextPage: boolean; endCursor: string | null };
     nodes: Array<GqlPullRequest | { __typename: string }> | null;
   };
+}
+
+interface GqlWatchedPRResponse {
+  rateLimit: GqlRateLimit | null;
+  repository: {
+    pullRequest: (GqlPullRequest & { __typename: "PullRequest" }) | null;
+  } | null;
 }
 
 interface GqlViewerResponse {
@@ -112,6 +124,8 @@ const SEARCH_QUERY = /* GraphQL */ `
           number
           title
           url
+          state
+          isInMergeQueue
           isDraft
           createdAt
           updatedAt
@@ -164,6 +178,89 @@ const SEARCH_QUERY = /* GraphQL */ `
           }
           recentCommits: commits(last: 30) {
             nodes { commit { oid } }
+          }
+          comments(last: 1) {
+            nodes {
+              author { login }
+              createdAt
+            }
+          }
+        }
+      }
+    }
+  }
+`;
+
+const WATCHED_PR_QUERY = /* GraphQL */ `
+  query WatchedPR($owner: String!, $name: String!, $number: Int!) {
+    rateLimit { cost remaining resetAt limit }
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        __typename
+        id
+        databaseId
+        number
+        title
+        url
+        state
+        isInMergeQueue
+        isDraft
+        createdAt
+        updatedAt
+        additions
+        deletions
+        mergeable
+        mergeStateStatus
+        repository { nameWithOwner }
+        author {
+          login
+          ... on User { avatarUrl }
+        }
+        headRefOid
+        reviewRequests(first: 50) {
+          nodes {
+            requestedReviewer {
+              __typename
+              ... on User { login }
+              ... on Team { combinedSlug }
+            }
+          }
+        }
+        reviews(first: 100) {
+          nodes {
+            author { login }
+            state
+            submittedAt
+            commit { oid }
+          }
+        }
+        commits(last: 1) {
+          totalCount
+          nodes {
+            commit {
+              oid
+              pushedDate
+              committedDate
+              statusCheckRollup {
+                state
+                contexts(first: 100) {
+                  nodes {
+                    __typename
+                    ... on CheckRun { name status conclusion startedAt completedAt }
+                    ... on StatusContext { state }
+                  }
+                }
+              }
+            }
+          }
+        }
+        recentCommits: commits(last: 30) {
+          nodes { commit { oid } }
+        }
+        comments(last: 1) {
+          nodes {
+            author { login }
+            createdAt
           }
         }
       }
@@ -305,13 +402,27 @@ function buildPRData(
   const headCommit = node.commits?.nodes?.[0]?.commit ?? null;
   const pushCutoff = headCommit?.pushedDate ?? headCommit?.committedDate ?? null;
   const pushCutoffMs = pushCutoff ? new Date(pushCutoff).getTime() : null;
-  const updatedMs = new Date(node.updatedAt).getTime();
   const mergeStateLower = mapMergeStateStatus(node.mergeStateStatus);
 
   const attentionReasons: string[] = [];
   let isReadyToMerge = false;
   if (isMine && !node.isDraft) {
-    if (pushCutoffMs != null && updatedMs > pushCutoffMs) {
+    const hasNewReview = reviewNodes.some(
+      (r) =>
+        r &&
+        r.author?.login !== myLogin &&
+        r.state !== "CHANGES_REQUESTED" &&
+        r.submittedAt &&
+        pushCutoffMs != null &&
+        new Date(r.submittedAt).getTime() > pushCutoffMs,
+    );
+    const lastComment = node.comments?.nodes?.[0] ?? null;
+    const hasNewComment =
+      lastComment != null &&
+      lastComment.author?.login !== myLogin &&
+      pushCutoffMs != null &&
+      new Date(lastComment.createdAt).getTime() > pushCutoffMs;
+    if (hasNewReview || hasNewComment) {
       attentionReasons.push("New activity");
     }
     const changesRequested = reviewNodes.some(
@@ -362,6 +473,8 @@ function buildPRData(
     ciStatus,
     ciTotal,
     ciFailed,
+    state: node.state ?? "OPEN",
+    isInMergeQueue: node.isInMergeQueue ?? false,
     matchedSources,
     isMine,
     requestedTeams,
@@ -552,10 +665,20 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
       }
     }
 
-    // Fire all search queries in parallel
-    const results = await Promise.all(
-      queryDefs.map(({ query, label }) => runSearchQuery(client, query, label, myLogin))
-    );
+    // Fire all search queries + watched PR queries in parallel
+    const watchedEntries = settings.watchedPRs ?? [];
+    const [results, watchedFetches] = await Promise.all([
+      Promise.all(queryDefs.map(({ query, label }) => runSearchQuery(client, query, label, myLogin))),
+      Promise.allSettled(
+        watchedEntries.map(async (w) => {
+          const [owner, name] = w.repo.split("/");
+          const res = await client<GqlWatchedPRResponse>(WATCHED_PR_QUERY, { owner, name, number: w.number });
+          const node = res.repository?.pullRequest;
+          if (!node || node.__typename !== "PullRequest") return null;
+          return buildPRData(node, myLogin, ["watched"]);
+        })
+      ),
+    ]);
 
     // Dedupe by databaseId, tracking all matched sources per PR
     const byId = new Map<number, PRData>();
@@ -570,16 +693,51 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
       }
     }
 
+    // Merge watched PRs into byId; tag with "watched" even if already present from search
+    const resolvedWatched: Array<{ repo: string; number: number; id: number; nodeId: string; title: string }> = [];
+    for (let i = 0; i < watchedFetches.length; i++) {
+      const r = watchedFetches[i];
+      if (r.status !== "fulfilled" || !r.value) continue;
+      const pr = r.value;
+      const existing = byId.get(pr.id);
+      if (!existing) {
+        byId.set(pr.id, pr);
+      } else if (!existing.matchedSources.includes("watched")) {
+        existing.matchedSources.push("watched");
+      }
+      // Track resolved metadata for write-back
+      const w = watchedEntries[i];
+      if (w && (w.id === 0 || w.title === "")) {
+        resolvedWatched.push({ repo: w.repo, number: w.number, id: pr.id, nodeId: pr.nodeId, title: pr.title });
+      }
+    }
+
+    // Write back resolved id/nodeId/title for newly-added watched entries
+    if (resolvedWatched.length > 0) {
+      const updatedWatched = (settings.watchedPRs ?? []).map((w) => {
+        const resolved = resolvedWatched.find((r) => r.repo === w.repo && r.number === w.number);
+        if (!resolved) return w;
+        return { ...w, id: resolved.id, nodeId: resolved.nodeId, title: resolved.title };
+      });
+      const updatedSettings = { ...settings, watchedPRs: updatedWatched };
+      await saveSettings(updatedSettings);
+      // Reflect updates in local reference so subsequent code sees correct ids
+      settings.watchedPRs = updatedWatched;
+    }
+
     // Subtractive pass: ignored repos, ignored PRs, ignored authors
+    // Watched PRs bypass repo/author ignores — only explicit PR-level ignore applies
     const ignoredRepoSet = new Set((settings.ignoredRepos ?? []).map((r) => r.toLowerCase()));
     const ignoredPRSet = new Set((settings.ignoredPRs ?? []).map((p) => p.id));
     const ignoredAuthorSet = new Set((settings.ignoredAuthors ?? []).map((a) => a.toLowerCase()));
-    let allPRs = Array.from(byId.values()).filter(
-      (pr) =>
+    let allPRs = Array.from(byId.values()).filter((pr) => {
+      if (pr.matchedSources.includes("watched")) return !ignoredPRSet.has(pr.id);
+      return (
         !ignoredRepoSet.has(pr.repo.toLowerCase()) &&
         !ignoredPRSet.has(pr.id) &&
         !ignoredAuthorSet.has(pr.author.toLowerCase())
-    );
+      );
+    });
 
     // Reuse cached PRs whose updatedAt didn't change — preserves transient state.
     const previousData = await getCachedData();
@@ -590,6 +748,17 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
       if (cached && cached.updatedAt === pr.updatedAt) {
         return {
           ...cached,
+          // Always take fresh values for fields that can change independently of updatedAt:
+          // state/isInMergeQueue: PR lifecycle events don't always bump updatedAt
+          // ciStatus/ciTotal/ciFailed: CI runs are async and don't bump updatedAt
+          // mergeable/mergeableState: GitHub recomputes mergeability async (base branch changes, etc.)
+          state: pr.state,
+          isInMergeQueue: pr.isInMergeQueue,
+          ciStatus: pr.ciStatus,
+          ciTotal: pr.ciTotal,
+          ciFailed: pr.ciFailed,
+          mergeable: pr.mergeable,
+          mergeableState: pr.mergeableState,
           matchedSources: pr.matchedSources,
           isReadyToMerge: pr.isReadyToMerge,
           needsAttention: pr.needsAttention,
@@ -622,11 +791,10 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
     }
 
     const cutoff = Date.now() - settings.freshnessFilterDays * 24 * 60 * 60 * 1000;
-    const prs = allPRs.filter(
-      (p) =>
-        new Date(p.updatedAt).getTime() >= cutoff &&
-        (sourceQuals.length === 0 || inScope(p))
-    );
+    const prs = allPRs.filter((p) => {
+      if (p.matchedSources.includes("watched")) return true;
+      return new Date(p.updatedAt).getTime() >= cutoff && (sourceQuals.length === 0 || inScope(p));
+    });
 
     prs.sort((a, b) => {
       const aScore = sortBucket(a);
