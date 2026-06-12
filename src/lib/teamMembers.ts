@@ -1,4 +1,4 @@
-import { readVault, writeVault, isVaultPresent, isUnlocked } from "./vault";
+import { getTeamMemberCache as readCache, setTeamMemberCache as writeCache } from "./storage";
 
 const TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 
@@ -9,19 +9,7 @@ export interface TeamCacheEntry {
 
 export type TeamCache = Record<string, TeamCacheEntry>;
 
-async function readCache(): Promise<TeamCache> {
-  if (!(await isVaultPresent()) || !(await isUnlocked())) return {};
-  const v = await readVault();
-  return v.teamMembers ?? {};
-}
-
-async function writeCache(cache: TeamCache): Promise<void> {
-  await writeVault({ teamMembers: cache });
-}
-
-export async function getTeamMemberCache(): Promise<TeamCache> {
-  return readCache();
-}
+export { readCache as getTeamMemberCache };
 
 async function fetchMembersFromGitHub(
   pat: string,
@@ -35,7 +23,7 @@ async function fetchMembersFromGitHub(
     const url = `https://api.github.com/orgs/${encodeURIComponent(org)}/teams/${encodeURIComponent(slug)}/members?per_page=100&page=${page}`;
     const res = await fetch(url, {
       headers: {
-        Authorization: `token ${pat}`,
+        Authorization: `Bearer ${pat}`,
         Accept: "application/vnd.github+json",
       },
     });
@@ -101,6 +89,7 @@ export async function resolveTeamMembers(
   );
 
   if (cacheUpdated) await writeCache(cache);
+
 
   return { members, errors };
 }

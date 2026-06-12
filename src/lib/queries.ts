@@ -1,7 +1,8 @@
 import type { Settings, PRData, CachedData, ReviewState, CIStatus } from "./types";
 import { getGraphqlClient } from "./github";
-import { getAuthenticatedUser, setAuthenticatedUser, getCachedData, saveSettings } from "./storage";
+import { getAuthenticatedUser, setAuthenticatedUser, getCachedData, saveSettings, getNoCiContexts, setNoCiContexts } from "./storage";
 import { resolveTeamMembers } from "./teamMembers";
+import { GraphqlResponseError } from "@octokit/graphql";
 
 // ---------- GraphQL response shapes ----------
 
@@ -268,6 +269,146 @@ const WATCHED_PR_QUERY = /* GraphQL */ `
   }
 `;
 
+const SEARCH_QUERY_NO_CONTEXTS = /* GraphQL */ `
+  query Search($q: String!, $cursor: String) {
+    rateLimit { cost remaining resetAt limit }
+    search(type: ISSUE, first: 30, query: $q, after: $cursor) {
+      issueCount
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        __typename
+        ... on PullRequest {
+          id
+          databaseId
+          number
+          title
+          url
+          state
+          isInMergeQueue
+          isDraft
+          createdAt
+          updatedAt
+          additions
+          deletions
+          mergeable
+          mergeStateStatus
+          repository { nameWithOwner }
+          author {
+            login
+            ... on User { avatarUrl }
+          }
+          headRefOid
+          reviewRequests(first: 50) {
+            nodes {
+              requestedReviewer {
+                __typename
+                ... on User { login }
+                ... on Team { combinedSlug }
+              }
+            }
+          }
+          reviews(first: 100) {
+            nodes {
+              author { login }
+              state
+              submittedAt
+              commit { oid }
+            }
+          }
+          commits(last: 1) {
+            totalCount
+            nodes {
+              commit {
+                oid
+                pushedDate
+                committedDate
+                statusCheckRollup { state }
+              }
+            }
+          }
+          recentCommits: commits(last: 30) {
+            nodes { commit { oid } }
+          }
+          comments(last: 1) {
+            nodes {
+              author { login }
+              createdAt
+            }
+          }
+        }
+      }
+    }
+  }
+`;
+
+const WATCHED_PR_QUERY_NO_CONTEXTS = /* GraphQL */ `
+  query WatchedPR($owner: String!, $name: String!, $number: Int!) {
+    rateLimit { cost remaining resetAt limit }
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        __typename
+        id
+        databaseId
+        number
+        title
+        url
+        state
+        isInMergeQueue
+        isDraft
+        createdAt
+        updatedAt
+        additions
+        deletions
+        mergeable
+        mergeStateStatus
+        repository { nameWithOwner }
+        author {
+          login
+          ... on User { avatarUrl }
+        }
+        headRefOid
+        reviewRequests(first: 50) {
+          nodes {
+            requestedReviewer {
+              __typename
+              ... on User { login }
+              ... on Team { combinedSlug }
+            }
+          }
+        }
+        reviews(first: 100) {
+          nodes {
+            author { login }
+            state
+            submittedAt
+            commit { oid }
+          }
+        }
+        commits(last: 1) {
+          totalCount
+          nodes {
+            commit {
+              oid
+              pushedDate
+              committedDate
+              statusCheckRollup { state }
+            }
+          }
+        }
+        recentCommits: commits(last: 30) {
+          nodes { commit { oid } }
+        }
+        comments(last: 1) {
+          nodes {
+            author { login }
+            createdAt
+          }
+        }
+      }
+    }
+  }
+`;
+
 // ---------- Mappers ----------
 
 function mapMergeable(v: GqlPullRequest["mergeable"]): boolean | null {
@@ -286,8 +427,26 @@ function checkRunTimestamp(c: GqlContextNode): number {
   return t ? new Date(t).getTime() : 0;
 }
 
+function mapRollupState(state: string): CIStatus {
+  if (state === "SUCCESS") return "success";
+  if (state === "FAILURE" || state === "ERROR") return "failure";
+  if (state === "PENDING" || state === "EXPECTED") return "pending";
+  return "unknown";
+}
+
+function isForbiddenContextsOnly(errors: ReadonlyArray<{ type?: string; path?: ReadonlyArray<string | number> }> | undefined): boolean {
+  if (!errors || errors.length === 0) return false;
+  return errors.every(
+    (e) =>
+      e.type === "FORBIDDEN" &&
+      Array.isArray(e.path) &&
+      e.path.some((p) => p === "statusCheckRollup")
+  );
+}
+
 function deriveCi(
-  rollupContexts: GqlContextNode[]
+  rollupContexts: GqlContextNode[],
+  rollupState?: string | null
 ): { ciStatus: CIStatus; ciTotal: number; ciFailed: number } {
   // Dedupe CheckRuns: GitHub returns every run (including superseded ones from
   // re-runs) in statusCheckRollup.contexts. Group by name and keep the latest
@@ -320,11 +479,97 @@ function deriveCi(
     }
   }
   let ciStatus: CIStatus;
-  if (ciTotal === 0) ciStatus = "unknown";
+  if (ciTotal === 0) ciStatus = rollupState ? mapRollupState(rollupState) : "unknown";
   else if (ciFailed > 0) ciStatus = "failure";
   else if (ciPending > 0) ciStatus = "pending";
   else ciStatus = "success";
   return { ciStatus, ciTotal, ciFailed };
+}
+
+async function fetchActionsCI(
+  pat: string,
+  owner: string,
+  repo: string,
+  sha: string
+): Promise<{ ciStatus: CIStatus; ciTotal: number; ciFailed: number }> {
+  const unknown = { ciStatus: "unknown" as CIStatus, ciTotal: 0, ciFailed: 0 };
+  let resp: Response;
+  try {
+    resp = await fetch(
+      `https://api.github.com/repos/${owner}/${repo}/actions/runs?head_sha=${sha}&per_page=20`,
+      {
+        headers: {
+          Authorization: `Bearer ${pat}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+        },
+      }
+    );
+  } catch {
+    return unknown;
+  }
+  if (!resp.ok) return unknown;
+
+  let data: { workflow_runs?: Array<{ status: string; conclusion: string | null }> };
+  try {
+    data = await resp.json();
+  } catch {
+    return unknown;
+  }
+
+  const runs = data.workflow_runs ?? [];
+  if (runs.length === 0) return unknown;
+
+  const failedConclusions = new Set(["failure", "timed_out", "action_required"]);
+  const pendingStatuses = new Set(["in_progress", "queued", "waiting", "requested", "pending"]);
+
+  const failed = runs.filter(
+    (r) => r.status === "completed" && failedConclusions.has(r.conclusion ?? "")
+  );
+  const stillRunning = runs.filter((r) => pendingStatuses.has(r.status));
+
+  // A failure is definitive even if other runs are still in progress
+  if (failed.length > 0) return { ciStatus: "failure", ciTotal: runs.length, ciFailed: failed.length };
+  if (stillRunning.length > 0) return { ciStatus: "pending", ciTotal: runs.length, ciFailed: 0 };
+  return { ciStatus: "success", ciTotal: runs.length, ciFailed: 0 };
+}
+
+function reapplyAttentionAfterCIUpdate(pr: PRData): void {
+  if (!pr.isMine || pr.isDraft) return;
+  // Rebuild CI-dependent attention reasons; non-CI reasons (New activity, Changes requested) stay
+  const reasons = pr.attentionReasons.filter(
+    (r) => r !== "CI failing" && r !== "Ready to merge"
+  );
+  if (pr.ciStatus === "failure") reasons.push("CI failing");
+  const readyToMerge =
+    pr.mergeableState === "clean" && pr.approvalCount >= 1 && pr.ciStatus !== "failure";
+  if (readyToMerge) reasons.push("Ready to merge");
+  pr.attentionReasons = reasons;
+  pr.isReadyToMerge = readyToMerge;
+  pr.needsAttention = reasons.length > 0;
+}
+
+async function supplementActionsCI(pat: string, prs: PRData[]): Promise<void> {
+  const qualifying = prs.filter(
+    (pr) =>
+      pr.state === "OPEN" &&
+      !pr.isDraft &&
+      pr.headSha !== "" &&
+      (pr.ciStatus === "pending" || pr.ciStatus === "unknown")
+  );
+  if (qualifying.length === 0) return;
+  await Promise.all(
+    qualifying.map(async (pr) => {
+      const [owner, repo] = pr.repo.split("/");
+      const result = await fetchActionsCI(pat, owner, repo, pr.headSha);
+      if (result.ciStatus !== "unknown") {
+        pr.ciStatus = result.ciStatus;
+        pr.ciTotal = result.ciTotal;
+        pr.ciFailed = result.ciFailed;
+        reapplyAttentionAfterCIUpdate(pr);
+      }
+    })
+  );
 }
 
 function deriveNewCommitCount(
@@ -379,7 +624,7 @@ function buildPRData(
   // CI status from statusCheckRollup
   const rollup = node.commits?.nodes?.[0]?.commit?.statusCheckRollup ?? null;
   const rollupContexts = rollup?.contexts?.nodes?.filter((c): c is GqlContextNode => c !== null) ?? [];
-  const { ciStatus, ciTotal, ciFailed } = deriveCi(rollupContexts);
+  const { ciStatus, ciTotal, ciFailed } = deriveCi(rollupContexts, rollup?.state);
 
   // New commit count — approximate via commits(last: 30) window.
   // If the user has reviewed and >30 commits have landed since, this undercounts.
@@ -506,18 +751,27 @@ async function runSearchQuery(
   client: GqlClient,
   q: string,
   label: string,
-  myLogin: string
+  myLogin: string,
+  withContexts: boolean
 ): Promise<QueryRunResult> {
   const prs: PRData[] = [];
   let cursor: string | null = null;
   let rateLimitRemaining: number | null = null;
   let truncated = false;
+  const query = withContexts ? SEARCH_QUERY : SEARCH_QUERY_NO_CONTEXTS;
 
   while (true) {
-    const data: GqlSearchResponse = await client<GqlSearchResponse>(SEARCH_QUERY, {
-      q,
-      cursor,
-    });
+    let data: GqlSearchResponse;
+    try {
+      data = await client<GqlSearchResponse>(query, { q, cursor });
+    } catch (err) {
+      if (err instanceof GraphqlResponseError && isForbiddenContextsOnly(err.errors)) {
+        await setNoCiContexts(true);
+        data = err.data as GqlSearchResponse;
+      } else {
+        throw err;
+      }
+    }
     rateLimitRemaining = data.rateLimit?.remaining ?? rateLimitRemaining;
 
     const nodes = data.search.nodes ?? [];
@@ -538,9 +792,11 @@ async function runSearchQuery(
 
 // ---------- Public API ----------
 
-const REQUIRED_SCOPES = ["repo", "read:org"] as const;
+const REQUIRED_CLASSIC_SCOPES = ["repo", "read:org"] as const;
 
-export type ScopeValidationResult = { ok: true } | { ok: false; reason: string };
+export type ScopeValidationResult =
+  | { ok: true; tokenKind: "classic" | "fine-grained" }
+  | { ok: false; reason: string };
 
 export async function validateTokenScopes(pat: string): Promise<ScopeValidationResult> {
   let res: Response;
@@ -552,25 +808,27 @@ export async function validateTokenScopes(pat: string): Promise<ScopeValidationR
       },
     });
   } catch (err) {
-    return { ok: false, reason: `Could not reach GitHub to verify token scopes: ${err instanceof Error ? err.message : String(err)}` };
+    return { ok: false, reason: `Could not reach GitHub to verify token: ${err instanceof Error ? err.message : String(err)}` };
   }
 
   if (!res.ok) {
     return { ok: false, reason: `GitHub rejected the token (HTTP ${res.status}).` };
   }
 
-  const header = res.headers.get("x-oauth-scopes");
-  // Fine-grained PATs return an empty (or missing) x-oauth-scopes header.
-  if (header === null || header.trim() === "") {
-    return {
-      ok: false,
-      reason: "This looks like a fine-grained token. This extension needs a classic PAT with exactly `repo` and `read:org` scopes.",
-    };
+  // Classic PATs always emit x-oauth-scopes (even when empty string).
+  // Fine-grained PATs do not emit it at all.
+  const oauthScopesHeader = res.headers.get("x-oauth-scopes");
+
+  if (oauthScopesHeader === null) {
+    // Fine-grained PAT — accept without scope check; clear capability flag so it re-evaluates
+    await setNoCiContexts(false);
+    return { ok: true, tokenKind: "fine-grained" };
   }
 
-  const scopes = header.split(",").map((s) => s.trim()).filter(Boolean);
+  // Classic PAT — enforce exact required scopes
+  const scopes = oauthScopesHeader.split(",").map((s) => s.trim()).filter(Boolean);
   const scopeSet = new Set(scopes);
-  const required = new Set<string>(REQUIRED_SCOPES);
+  const required = new Set<string>(REQUIRED_CLASSIC_SCOPES);
 
   const missing = [...required].filter((s) => !scopeSet.has(s));
   if (missing.length > 0) {
@@ -585,7 +843,8 @@ export async function validateTokenScopes(pat: string): Promise<ScopeValidationR
     };
   }
 
-  return { ok: true };
+  await setNoCiContexts(false);
+  return { ok: true, tokenKind: "classic" };
 }
 
 export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
@@ -667,12 +926,24 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
 
     // Fire all search queries + watched PR queries in parallel
     const watchedEntries = settings.watchedPRs ?? [];
+    const withContexts = !(await getNoCiContexts());
+    const watchedQuery = withContexts ? WATCHED_PR_QUERY : WATCHED_PR_QUERY_NO_CONTEXTS;
     const [results, watchedFetches] = await Promise.all([
-      Promise.all(queryDefs.map(({ query, label }) => runSearchQuery(client, query, label, myLogin))),
+      Promise.all(queryDefs.map(({ query, label }) => runSearchQuery(client, query, label, myLogin, withContexts))),
       Promise.allSettled(
         watchedEntries.map(async (w) => {
           const [owner, name] = w.repo.split("/");
-          const res = await client<GqlWatchedPRResponse>(WATCHED_PR_QUERY, { owner, name, number: w.number });
+          let res: GqlWatchedPRResponse;
+          try {
+            res = await client<GqlWatchedPRResponse>(watchedQuery, { owner, name, number: w.number });
+          } catch (err) {
+            if (err instanceof GraphqlResponseError && isForbiddenContextsOnly(err.errors)) {
+              await setNoCiContexts(true);
+              res = err.data as GqlWatchedPRResponse;
+            } else {
+              throw err;
+            }
+          }
           const node = res.repository?.pullRequest;
           if (!node || node.__typename !== "PullRequest") return null;
           return buildPRData(node, myLogin, ["watched"]);
@@ -795,6 +1066,10 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
       if (p.matchedSources.includes("watched")) return true;
       return new Date(p.updatedAt).getTime() >= cutoff && (sourceQuals.length === 0 || inScope(p));
     });
+
+    // Supplement pending/unknown CI status via GitHub Actions REST API.
+    // Only fires for open, non-draft PRs where GraphQL gave no conclusive answer.
+    await supplementActionsCI(settings.pat, prs);
 
     prs.sort((a, b) => {
       const aScore = sortBucket(a);

@@ -28,6 +28,7 @@ export interface WatchedPR {
 
 export interface Settings {
   pat: string;
+  tokenKind: "classic" | "fine-grained" | "";
   // Sources — expand (OR within)
   includeReviewRequestedMe: boolean;
   includeOwnPRs: boolean;
@@ -60,6 +61,7 @@ export interface Settings {
 
 export const DEFAULT_SETTINGS: Settings = {
   pat: "",
+  tokenKind: "",
   includeReviewRequestedMe: true,
   includeOwnPRs: false,
   teammates: [],

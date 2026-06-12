@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from "react";
 import type { Settings } from "../../lib/types";
 import { DEFAULT_SETTINGS } from "../../lib/types";
 import { getSettings, saveSettings, setAuthenticatedUser, getCachedData } from "../../lib/storage";
+import { clearPat, encryptPat, getSessionPat } from "../../lib/vault";
 import { getGraphqlClient } from "../../lib/github";
 import { validateTokenScopes } from "../../lib/queries";
 import type { CachedData } from "../../lib/types";
@@ -146,12 +147,15 @@ function Toggle({
   );
 }
 
-const TOKEN_URL =
+const FG_TOKEN_URL =
+  "https://github.com/settings/personal-access-tokens/new?description=PR%20Tracker";
+const CLASSIC_TOKEN_URL =
   "https://github.com/settings/tokens/new?scopes=repo,read:org&description=PR%20Tracker";
 
 export default function SettingsView() {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [pendingPat, setPendingPat] = useState("");
+  const [pendingPassword, setPendingPassword] = useState("");
   const [testStatus, setTestStatus] = useState<"idle" | "loading" | "ok" | "error">("idle");
   const [testMessage, setTestMessage] = useState("");
   const [cachedData, setCachedData] = useState<CachedData | null>(null);
@@ -166,7 +170,26 @@ export default function SettingsView() {
   const hasToken = !!settings.pat;
 
   useEffect(() => {
-    getSettings().then((s) => {
+    getSettings().then(async (s) => {
+      // Backfill tokenKind for tokens saved before this field existed
+      const sessionPat = await getSessionPat();
+      if (sessionPat && !s.tokenKind) {
+        try {
+          const res = await fetch("https://api.github.com/user", {
+            headers: { Authorization: `Bearer ${sessionPat}`, Accept: "application/vnd.github+json" },
+          });
+          if (res.ok) {
+            const kind = res.headers.get("x-oauth-scopes") !== null ? "classic" : "fine-grained";
+            const updated = { ...s, tokenKind: kind } as typeof s;
+            await saveSettings(updated);
+            setSettings(updated);
+            requestAnimationFrame(() => { initialLoad.current = false; });
+            return;
+          }
+        } catch {
+          // ignore — leave tokenKind empty, no banner
+        }
+      }
       setSettings(s);
       // allow auto-save effect to run after the initial load completes
       requestAnimationFrame(() => {
@@ -178,11 +201,13 @@ export default function SettingsView() {
 
     const listener = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
       if (area !== "local") return;
-      if (changes.vault) {
+      if (changes.cachedData) {
         getCachedData().then((d) => {
           setCachedData(d);
           setRefreshingTeams(false);
         });
+      }
+      if (changes.teamMembers) {
         getTeamMemberCache().then(setTeamCache);
       }
     };
@@ -204,7 +229,8 @@ export default function SettingsView() {
 
   async function handleSaveToken() {
     const token = pendingPat.trim();
-    if (!token) return;
+    const password = pendingPassword;
+    if (!token || !password) return;
     setTestStatus("loading");
     setTestMessage("");
     try {
@@ -218,11 +244,13 @@ export default function SettingsView() {
         setTestMessage(scopeCheck.reason);
         return;
       }
+      await encryptPat(token, password);
       await setAuthenticatedUser(data.viewer.login);
-      const next = { ...settings, pat: token };
+      const next = { ...settings, pat: token, tokenKind: scopeCheck.tokenKind };
       await saveSettings(next);
       setSettings(next);
       setPendingPat("");
+      setPendingPassword("");
       setTestStatus("ok");
       setTestMessage(`Authenticated as @${data.viewer.login}`);
     } catch (err) {
@@ -232,7 +260,8 @@ export default function SettingsView() {
   }
 
   async function handleRemoveToken() {
-    const next = { ...settings, pat: "" };
+    await clearPat();
+    const next = { ...settings, pat: "", tokenKind: "" as const };
     await saveSettings(next);
     setSettings(next);
     setTestStatus("idle");
@@ -333,55 +362,101 @@ export default function SettingsView() {
         <h2 className="text-sm font-semibold text-[var(--text-primary)]">GitHub Authentication</h2>
 
         {hasToken ? (
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <span className="text-[var(--success)] text-sm">●</span>
-              <span className="text-[var(--text-primary)] text-sm">
-                Token configured
-                {testMessage && testStatus === "ok" && (
-                  <span className="text-[var(--text-secondary)]"> · {testMessage}</span>
-                )}
-              </span>
+          <div className="flex flex-col gap-2">
+            {settings.tokenKind === "classic" && (
+              <div className="flex gap-2 bg-[var(--warning-bg,#fff8e1)] border border-[var(--warning,#f9a825)] rounded-md px-3 py-2 text-xs text-[var(--text-primary)]">
+                <span className="mt-0.5 shrink-0">⚠</span>
+                <span>
+                  You&rsquo;re using a <strong>classic personal access token</strong>. Classic tokens grant broad write access this extension doesn&rsquo;t need.{" "}
+                  <a
+                    href={FG_TOKEN_URL}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="underline text-[var(--accent-blue-link)]"
+                  >
+                    Switch to a fine-grained token
+                  </a>{" "}
+                  for better security.
+                </span>
+              </div>
+            )}
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="text-[var(--success)] text-sm">●</span>
+                <span className="text-[var(--text-primary)] text-sm">
+                  Token configured
+                  {testMessage && testStatus === "ok" && (
+                    <span className="text-[var(--text-secondary)]"> · {testMessage}</span>
+                  )}
+                </span>
+              </div>
+              <button
+                onClick={handleRemoveToken}
+                className="px-3 py-1.5 border border-[var(--danger)] text-[var(--danger)] hover:bg-[var(--danger-bg)] rounded-md text-sm transition-colors"
+              >
+                Remove token
+              </button>
             </div>
-            <button
-              onClick={handleRemoveToken}
-              className="px-3 py-1.5 border border-[var(--danger)] text-[var(--danger)] hover:bg-[var(--danger-bg)] rounded-md text-sm transition-colors"
-            >
-              Remove token
-            </button>
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            <div>
-              <p className="text-xs text-[var(--text-secondary)] mb-2">
-                Required scopes (exact match):{" "}
-                <code className="text-[var(--accent-blue-link)]">repo</code>,{" "}
-                <code className="text-[var(--accent-blue-link)]">read:org</code>. Tokens with extra scopes will be rejected for your security.
+            <div className="flex flex-col gap-2">
+              <div>
+                <p className="text-xs font-medium text-[var(--text-primary)] mb-1">Fine-grained token <span className="text-[var(--success)] font-normal">(recommended)</span></p>
+                <p className="text-xs text-[var(--text-secondary)] mb-1.5">
+                  Required repository permissions:{" "}
+                  <code className="text-[var(--accent-blue-link)]">Actions</code>,{" "}
+                  <code className="text-[var(--accent-blue-link)]">Commit statuses</code>,{" "}
+                  <code className="text-[var(--accent-blue-link)]">Contents</code>,{" "}
+                  <code className="text-[var(--accent-blue-link)]">Metadata</code>,{" "}
+                  <code className="text-[var(--accent-blue-link)]">Pull requests</code>{" "}
+                  — all Read. If using team features, also{" "}
+                  <code className="text-[var(--accent-blue-link)]">Members</code> (org permission, Read).
+                </p>
+                <a
+                  href={FG_TOKEN_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[var(--btn-primary)] hover:bg-[var(--btn-primary-hover)] text-white text-sm rounded-md transition-colors"
+                >
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
+                    <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z" />
+                  </svg>
+                  Create fine-grained token
+                </a>
+              </div>
+              <p className="text-xs text-[var(--text-secondary)]">
+                Or use a{" "}
+                <a
+                  href={CLASSIC_TOKEN_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="underline text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  classic token
+                </a>{" "}
+                (scopes: <code>repo</code>, <code>read:org</code> — grants broader access than needed).
               </p>
-              <a
-                href={TOKEN_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[var(--btn-primary)] hover:bg-[var(--btn-primary-hover)] text-white text-sm rounded-md transition-colors"
-              >
-                <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor">
-                  <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z" />
-                </svg>
-                Create token on GitHub
-              </a>
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-col gap-2">
               <input
                 type="password"
                 value={pendingPat}
                 onChange={(e) => setPendingPat(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && handleSaveToken()}
                 placeholder="Paste token here…"
-                className="flex-1 bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded-md px-3 py-1.5 text-sm text-[var(--text-primary)] placeholder-[var(--text-placeholder)] focus:outline-none focus:border-[var(--accent-blue)]"
+                className="bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded-md px-3 py-1.5 text-sm text-[var(--text-primary)] placeholder-[var(--text-placeholder)] focus:outline-none focus:border-[var(--accent-blue)]"
+              />
+              <input
+                type="password"
+                value={pendingPassword}
+                onChange={(e) => setPendingPassword(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && handleSaveToken()}
+                placeholder="Password to encrypt token"
+                className="bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded-md px-3 py-1.5 text-sm text-[var(--text-primary)] placeholder-[var(--text-placeholder)] focus:outline-none focus:border-[var(--accent-blue)]"
               />
               <button
                 onClick={handleSaveToken}
-                disabled={!pendingPat.trim() || testStatus === "loading"}
+                disabled={!pendingPat.trim() || !pendingPassword || testStatus === "loading"}
                 className="px-3 py-1.5 bg-[var(--btn-primary)] hover:bg-[var(--btn-primary-hover)] text-white text-sm rounded-md disabled:opacity-50 transition-colors"
               >
                 {testStatus === "loading" ? "Saving…" : "Save"}

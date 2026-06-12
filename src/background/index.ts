@@ -1,13 +1,14 @@
 import { getCachedData, getSettings, saveSettings, setCachedData } from "../lib/storage";
 import { fetchAllPRs, needsAction } from "../lib/queries";
 import { resolveTeamMembers } from "../lib/teamMembers";
-import { isUnlocked, isVaultPresent } from "../lib/vault";
+import { isUnlocked, isVaultPresent, migrateLegacyVault } from "../lib/vault";
 import type { PRData, Settings } from "../lib/types";
 
 const ALARM_NAME = "pr-tracker-refresh";
 const LOCK_BADGE = "🔒";
 
 chrome.runtime.onInstalled.addListener(() => {
+  migrateLegacyVault();
   scheduleAlarm();
   applyDisplayMode();
   applyLockBadge();
@@ -67,13 +68,13 @@ async function settingsChanged() {
 }
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes.vault) {
+  if (area === "local" && (changes.encryptedPat || changes.settings)) {
     settingsChanged();
   }
-  if (area === "session" && changes.vaultKey) {
+  if (area === "session" && changes.pat) {
     // Unlock or lock just happened
     applyLockBadge();
-    if (changes.vaultKey.newValue) {
+    if (changes.pat.newValue) {
       // Just unlocked — refresh state
       lastSettingsSnapshot = null;
       settingsChanged();
@@ -209,6 +210,7 @@ async function applyLockBadge() {
   await applyBadgeFromCache();
 }
 
+migrateLegacyVault();
 scheduleAlarm();
 refresh();
 applyDisplayMode();

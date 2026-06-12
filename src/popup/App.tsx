@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { getCachedData, getSettings, saveSettings } from "../lib/storage";
-import { needsAction } from "../lib/queries";
+import { getCachedData, getSettings, saveSettings, setAuthenticatedUser } from "../lib/storage";
+import { needsAction, validateTokenScopes } from "../lib/queries";
 import { DEFAULT_SETTINGS } from "../lib/types";
 import type { PRData, Settings } from "../lib/types";
-import { isVaultPresent, isUnlocked } from "../lib/vault";
+import { isVaultPresent, isUnlocked, encryptPat, migrateLegacyVault } from "../lib/vault";
+import { getGraphqlClient } from "../lib/github";
 import PRRow from "./components/PRRow";
 import SettingsView from "./components/SettingsView";
-import SetupScreen from "./components/SetupScreen";
 import UnlockScreen from "./components/UnlockScreen";
 import WatchPRModal from "./WatchPRModal";
 
@@ -18,6 +18,7 @@ export default function App() {
 
   useEffect(() => {
     async function check() {
+      await migrateLegacyVault();
       const present = await isVaultPresent();
       if (!present) {
         setVaultState("missing");
@@ -31,8 +32,8 @@ export default function App() {
       changes: Record<string, chrome.storage.StorageChange>,
       area: string,
     ) => {
-      if (area === "local" && changes.vault) check();
-      if (area === "session" && changes.vaultKey) check();
+      if (area === "local" && changes.encryptedPat) check();
+      if (area === "session" && changes.pat) check();
     };
     chrome.storage.onChanged.addListener(listener);
     return () => chrome.storage.onChanged.removeListener(listener);
@@ -45,13 +46,160 @@ export default function App() {
       </div>
     );
   }
-  if (vaultState === "missing") return <SetupScreen />;
   if (vaultState === "locked") return <UnlockScreen />;
 
-  return <UnlockedApp />;
+  return <UnlockedApp vaultMissing={vaultState === "missing"} />;
 }
 
-function UnlockedApp() {
+const FG_TOKEN_URL = "https://github.com/settings/personal-access-tokens/new?description=PR%20Tracker";
+const CLASSIC_TOKEN_URL = "https://github.com/settings/tokens/new?scopes=repo,read:org&description=PR%20Tracker";
+
+function ConnectGitHub({
+  vaultMissing,
+  settings,
+  onConnected,
+}: {
+  vaultMissing: boolean;
+  settings: Settings;
+  onConnected: (s: Settings) => void;
+}) {
+  const [pat, setPat] = useState("");
+  const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [status, setStatus] = useState<"idle" | "loading" | "error">("idle");
+  const [error, setError] = useState("");
+
+  const passwordOk = !vaultMissing || (password.length >= 8 && password === confirm);
+  const canSave = !!pat.trim() && passwordOk && status !== "loading";
+
+  async function handleSave() {
+    if (!canSave) return;
+    const token = pat.trim();
+    setStatus("loading");
+    setError("");
+    try {
+      const client = getGraphqlClient(token);
+      const gqlData = await client<{ viewer: { login: string } }>(`query { viewer { login } }`);
+      const check = await validateTokenScopes(token);
+      if (!check.ok) {
+        setStatus("error");
+        setError(check.reason);
+        return;
+      }
+      const next = { ...settings, pat: token, tokenKind: check.tokenKind };
+      if (vaultMissing) {
+        await encryptPat(token, password);
+      }
+      await setAuthenticatedUser(gqlData.viewer.login);
+      await saveSettings(next);
+      onConnected(next);
+      chrome.runtime.sendMessage({ type: "REFRESH" });
+    } catch (err) {
+      setStatus("error");
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-4 px-5 py-8">
+      <div className="flex flex-col gap-1">
+        <h2 className="text-sm font-semibold text-[var(--text-primary)]">Connect to GitHub</h2>
+        <p className="text-xs text-[var(--text-secondary)]">
+          Add a personal access token to start tracking pull requests.
+        </p>
+      </div>
+
+      <div className="flex flex-col gap-1.5">
+        <p className="text-xs font-medium text-[var(--text-primary)]">
+          Fine-grained token{" "}
+          <span className="text-[var(--success)] font-normal">(recommended)</span>
+        </p>
+        <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+          Required repository permissions:{" "}
+          <code className="text-[var(--accent-blue-link)]">Actions</code>,{" "}
+          <code className="text-[var(--accent-blue-link)]">Commit statuses</code>,{" "}
+          <code className="text-[var(--accent-blue-link)]">Contents</code>,{" "}
+          <code className="text-[var(--accent-blue-link)]">Metadata</code>,{" "}
+          <code className="text-[var(--accent-blue-link)]">Pull requests</code> — all Read.
+          If using team features, also{" "}
+          <code className="text-[var(--accent-blue-link)]">Members</code> (org permission, Read).
+        </p>
+        <a
+          href={FG_TOKEN_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="self-start inline-flex items-center gap-1.5 px-3 py-1.5 bg-[var(--btn-primary)] hover:bg-[var(--btn-primary-hover)] text-white text-sm rounded-md transition-colors"
+        >
+          <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z" />
+          </svg>
+          Create fine-grained token
+        </a>
+        <p className="text-xs text-[var(--text-secondary)]">
+          Or use a{" "}
+          <a
+            href={CLASSIC_TOKEN_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline hover:text-[var(--text-primary)]"
+          >
+            classic token
+          </a>{" "}
+          (scopes: <code>repo</code>, <code>read:org</code>).
+        </p>
+      </div>
+
+      <div className="flex flex-col gap-2">
+        <input
+          type="password"
+          value={pat}
+          onChange={(e) => { setPat(e.target.value); setError(""); }}
+          onKeyDown={(e) => e.key === "Enter" && !vaultMissing && handleSave()}
+          placeholder="Paste token here…"
+          className="bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded-md px-3 py-1.5 text-sm text-[var(--text-primary)] placeholder-[var(--text-placeholder)] focus:outline-none focus:border-[var(--accent-blue)]"
+        />
+        {vaultMissing && (
+          <>
+            <p className="text-xs text-[var(--text-secondary)] mt-1">
+              Set a master password to encrypt your token. It&rsquo;s never sent anywhere — you&rsquo;ll enter it each time you open the extension.
+            </p>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => { setPassword(e.target.value); setError(""); }}
+              placeholder="Master password (8+ chars)"
+              className="bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded-md px-3 py-1.5 text-sm text-[var(--text-primary)] placeholder-[var(--text-placeholder)] focus:outline-none focus:border-[var(--accent-blue)]"
+            />
+            <input
+              type="password"
+              value={confirm}
+              onChange={(e) => { setConfirm(e.target.value); setError(""); }}
+              onKeyDown={(e) => e.key === "Enter" && handleSave()}
+              placeholder="Confirm password"
+              className="bg-[var(--bg-canvas)] border border-[var(--border-default)] rounded-md px-3 py-1.5 text-sm text-[var(--text-primary)] placeholder-[var(--text-placeholder)] focus:outline-none focus:border-[var(--accent-blue)]"
+            />
+            {confirm.length > 0 && password !== confirm && (
+              <p className="text-xs text-[var(--danger)]">Passwords don&rsquo;t match.</p>
+            )}
+            {password.length > 0 && password.length < 8 && (
+              <p className="text-xs text-[var(--danger)]">Use at least 8 characters.</p>
+            )}
+          </>
+        )}
+        <button
+          onClick={handleSave}
+          disabled={!canSave}
+          className="px-3 py-1.5 bg-[var(--btn-primary)] hover:bg-[var(--btn-primary-hover)] text-white text-sm rounded-md disabled:opacity-50 transition-colors"
+        >
+          {status === "loading" ? "Saving…" : "Save"}
+        </button>
+        {error && <p className="text-xs text-[var(--danger)]">{error}</p>}
+      </div>
+    </div>
+  );
+}
+
+function UnlockedApp({ vaultMissing }: { vaultMissing: boolean }) {
   const { data, isLoading, refetch } = useQuery({
     queryKey: ["prs"],
     queryFn: getCachedData,
@@ -95,7 +243,7 @@ function UnlockedApp() {
     ) => {
       if (area !== "local") return;
       if (changes.syncing) setSyncing(!!changes.syncing.newValue);
-      if (changes.vault) refetch();
+      if (changes.vault || changes.cachedData) refetch();
     };
     chrome.storage.onChanged.addListener(listener);
     return () => chrome.storage.onChanged.removeListener(listener);
@@ -273,7 +421,7 @@ function UnlockedApp() {
   }
 
   const showDrafts = !!settings.showDrafts;
-  const unconfigured = !!data?.unconfigured;
+  const unconfigured = vaultMissing || !!data?.unconfigured;
 
   const isSidebar =
     typeof document !== "undefined" &&
@@ -306,7 +454,7 @@ function UnlockedApp() {
               {view === "settings" ? "Settings" : "PR Tracker"}
             </span>
           )}
-          {view === "prs" && actionCount > 0 && (
+          {view === "prs" && !unconfigured && actionCount > 0 && (
             <span className="bg-[var(--danger)] text-white text-xs font-bold rounded-full px-1.5 py-0.5 min-w-[18px] text-center leading-none">
               {actionCount}
             </span>
@@ -338,7 +486,7 @@ function UnlockedApp() {
                 </svg>
               </button>
             )}
-            <button
+            {!unconfigured && <button
               onClick={() => setWatchModalOpen(true)}
               className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors p-1 rounded"
               title="Watch a PR"
@@ -351,7 +499,7 @@ function UnlockedApp() {
               >
                 <path d="M8 2c1.981 0 3.671.992 4.933 2.078 1.27 1.091 2.187 2.345 2.637 3.023a1.62 1.62 0 0 1 0 1.798c-.45.678-1.367 1.932-2.637 3.023C11.671 13.008 9.981 14 8 14c-1.981 0-3.671-.992-4.933-2.078C1.797 10.83.88 9.576.43 8.898a1.62 1.62 0 0 1 0-1.798c.45-.677 1.367-1.931 2.637-3.022C4.329 2.992 6.019 2 8 2ZM1.679 7.932a.12.12 0 0 0 0 .136c.411.622 1.241 1.75 2.366 2.717C5.176 11.758 6.527 12.5 8 12.5c1.473 0 2.824-.742 3.955-1.715 1.124-.967 1.954-2.096 2.366-2.717a.12.12 0 0 0 0-.136c-.412-.621-1.242-1.75-2.366-2.717C10.824 4.242 9.473 3.5 8 3.5c-1.473 0-2.824.742-3.955 1.715-1.124.967-1.954 2.096-2.366 2.717ZM8 10a2 2 0 1 1-.001-3.999A2 2 0 0 1 8 10Z" />
               </svg>
-            </button>
+            </button>}
             <button
               onClick={() => setView("settings")}
               className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors p-1 rounded"
@@ -446,30 +594,8 @@ function UnlockedApp() {
       <div className="overflow-y-auto flex-1 min-h-0">
         {view === "settings" ? (
           <SettingsView />
-        ) : data?.unconfigured ? (
-          <div className="flex flex-col items-center justify-center py-12 px-6 gap-3 text-center">
-            <svg
-              width="36"
-              height="36"
-              viewBox="0 0 16 16"
-              fill="currentColor"
-              className="text-[var(--accent-blue)]"
-            >
-              <path d="M8 0c4.42 0 8 3.58 8 8a8.013 8.013 0 0 1-5.45 7.59c-.4.08-.55-.17-.55-.38 0-.27.01-1.13.01-2.2 0-.75-.25-1.23-.54-1.48 1.78-.2 3.65-.88 3.65-3.95 0-.88-.31-1.59-.82-2.15.08-.2.36-1.02-.08-2.12 0 0-.67-.22-2.2.82-.64-.18-1.32-.27-2-.27-.68 0-1.36.09-2 .27-1.53-1.03-2.2-.82-2.2-.82-.44 1.1-.16 1.92-.08 2.12-.51.56-.82 1.28-.82 2.15 0 3.06 1.86 3.75 3.64 3.95-.23.2-.44.55-.51 1.07-.46.21-1.61.55-2.33-.66-.15-.24-.6-.83-1.23-.82-.67.01-.27.38.01.53.34.19.73.9.82 1.13.16.45.68 1.31 2.69.94 0 .67.01 1.3.01 1.49 0 .21-.15.45-.55.38A7.995 7.995 0 0 1 0 8c0-4.42 3.58-8 8-8Z" />
-            </svg>
-            <h2 className="text-base font-semibold text-[var(--text-primary)]">
-              Connect to GitHub
-            </h2>
-            <p className="text-sm text-[var(--text-secondary)] max-w-xs">
-              Add a personal access token to start tracking pull requests.
-            </p>
-            <button
-              onClick={() => setView("settings")}
-              className="mt-1 px-4 py-1.5 bg-[var(--btn-primary)] hover:bg-[var(--btn-primary-hover)] text-white text-sm rounded-md transition-colors"
-            >
-              Open settings
-            </button>
-          </div>
+        ) : vaultMissing || data?.unconfigured ? (
+          <ConnectGitHub vaultMissing={vaultMissing} settings={settings} onConnected={setSettings} />
         ) : (
           <>
             {data?.error && (
