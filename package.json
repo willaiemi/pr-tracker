@@ -5,7 +5,10 @@
   "private": true,
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "dev:firefox": "TARGET=firefox vite",
+    "build": "pnpm build:chrome && pnpm build:firefox",
+    "build:chrome": "TARGET=chrome vite build",
+    "build:firefox": "TARGET=firefox vite build",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit"
   },
