@@ -169,6 +169,7 @@ export default function SettingsView() {
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const hasToken = !!settings.pat;
+  const supportsSidebar = typeof chrome !== "undefined" && !!chrome.sidePanel;
 
   useEffect(() => {
     getSettings().then(async (s) => {
@@ -749,16 +750,18 @@ export default function SettingsView() {
             >
               Popup
             </button>
-            <button
-              onClick={() => updateField("displayMode", "sidebar")}
-              className={`flex-1 px-3 py-1.5 text-sm rounded-md border transition-colors ${
-                settings.displayMode === "sidebar"
-                  ? "bg-[var(--accent-blue)]/10 border-[var(--accent-blue)] text-[var(--accent-blue)]"
-                  : "bg-transparent border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              }`}
-            >
-              Sidebar
-            </button>
+            {supportsSidebar && (
+              <button
+                onClick={() => updateField("displayMode", "sidebar")}
+                className={`flex-1 px-3 py-1.5 text-sm rounded-md border transition-colors ${
+                  settings.displayMode === "sidebar"
+                    ? "bg-[var(--accent-blue)]/10 border-[var(--accent-blue)] text-[var(--accent-blue)]"
+                    : "bg-transparent border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                Sidebar
+              </button>
+            )}
           </div>
         </div>
         <div>
