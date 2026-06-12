@@ -3,7 +3,6 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App";
 import { getSettings } from "../lib/storage";
-import { isUnlocked } from "../lib/vault";
 import "./index.css";
 
 if (new URLSearchParams(window.location.search).get("mode") === "sidebar") {
@@ -28,25 +27,23 @@ const onSystemChange = () => {
 };
 mql.addEventListener("change", onSystemChange);
 
-// Apply system default immediately; settings are encrypted and may not be readable yet.
+// Apply system default immediately; the stored theme loads a tick later.
 applyTheme("auto");
 
-async function loadThemeFromVault() {
-  if (!(await isUnlocked())) return;
+async function loadTheme() {
   try {
     const s = await getSettings();
     currentTheme = s.theme ?? "auto";
     applyTheme(currentTheme);
   } catch {
-    // Locked or missing — keep system default
+    // Keep system default
   }
 }
 
-loadThemeFromVault();
+loadTheme();
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area === "local" && changes.vault) loadThemeFromVault();
-  if (area === "session" && changes.vaultKey) loadThemeFromVault();
+  if (area === "local" && changes.settings) loadTheme();
 });
 
 const queryClient = new QueryClient({

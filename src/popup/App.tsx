@@ -243,7 +243,7 @@ function UnlockedApp({ vaultMissing }: { vaultMissing: boolean }) {
     ) => {
       if (area !== "local") return;
       if (changes.syncing) setSyncing(!!changes.syncing.newValue);
-      if (changes.vault || changes.cachedData) refetch();
+      if (changes.cachedData) refetch();
     };
     chrome.storage.onChanged.addListener(listener);
     return () => chrome.storage.onChanged.removeListener(listener);
