@@ -1,6 +1,6 @@
 # Context
 
-Glossary for the PR Tracker Chrome extension.
+Glossary for the PR Tracker browser extension (Chrome and Firefox).
 
 ## Terms
 
@@ -14,10 +14,10 @@ A GitHub personal access token created at `github.com/settings/personal-access-t
 The single user or org that a fine-grained PAT is bound to. The token cannot see repositories outside this owner. For this extension, the resource owner is expected to be the Stord org.
 
 ### Encrypted PAT
-The only thing that ever requires a password. The PAT string is encrypted with AES-GCM using a key derived from the master password via PBKDF2. The ciphertext blob (+ KDF salt) is stored in `chrome.storage.local["encryptedPat"]`. All other app data (settings, cache, github username, team member cache) is stored in plaintext — no password required to read it.
+The only thing that ever requires a password. The PAT string is encrypted with AES-GCM using a key derived from the master password via PBKDF2. The ciphertext blob (+ KDF salt) is stored in extension local storage under the `encryptedPat` key. All other app data (settings, cache, github username, team member cache) is stored in plaintext — no password required to read it.
 
 ### Session PAT
-The decrypted PAT held in `chrome.storage.session["pat"]` for the lifetime of the browser session. Populated by entering the master password on the Unlock screen. Cleared automatically when the browser closes. The service worker and popup both read from this key to make GitHub API calls.
+The decrypted PAT held in extension session storage under the `pat` key for the lifetime of the browser session. Populated by entering the master password on the Unlock screen. Cleared automatically when the browser closes. The background worker and popup both read from this key to make GitHub API calls.
 
 ### Master password
 The password the user enters to encrypt/decrypt the PAT. It is **never stored** — only used transiently to derive a PBKDF2 key. The extension cannot validate whether the password is "correct" in isolation; it only knows decryption failed when the AES-GCM authentication tag doesn't match.
