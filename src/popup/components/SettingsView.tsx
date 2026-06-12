@@ -8,6 +8,7 @@ import { validateTokenScopes } from "../../lib/queries";
 import type { CachedData } from "../../lib/types";
 import { getTeamMemberCache } from "../../lib/teamMembers";
 import type { TeamCache } from "../../lib/teamMembers";
+import { browser } from "../../lib/browser";
 
 function TagList({
   label,
@@ -211,8 +212,8 @@ export default function SettingsView() {
         getTeamMemberCache().then(setTeamCache);
       }
     };
-    chrome.storage.onChanged.addListener(listener);
-    return () => chrome.storage.onChanged.removeListener(listener);
+    browser.storage.onChanged.addListener(listener);
+    return () => browser.storage.onChanged.removeListener(listener);
   }, []);
 
   // Auto-save settings, debounced
@@ -518,7 +519,7 @@ export default function SettingsView() {
               <button
                 onClick={() => {
                   setRefreshingTeams(true);
-                  chrome.runtime.sendMessage({ type: "REFRESH_TEAM_MEMBERS" });
+                  browser.runtime.sendMessage({ type: "REFRESH_TEAM_MEMBERS" });
                 }}
                 disabled={refreshingTeams}
                 className="self-start px-2 py-1 text-xs border border-[var(--border-default)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-muted)] rounded-md transition-colors disabled:opacity-50"

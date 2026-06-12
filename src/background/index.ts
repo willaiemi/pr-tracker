@@ -3,18 +3,24 @@ import { fetchAllPRs, needsAction } from "../lib/queries";
 import { resolveTeamMembers } from "../lib/teamMembers";
 import { isUnlocked, isVaultPresent, migrateLegacyVault } from "../lib/vault";
 import type { PRData, Settings } from "../lib/types";
+import { browser } from "../lib/browser";
+
+// chrome.sidePanel is Chrome-only; undefined on Firefox.
+const sidePanel = (globalThis as any).chrome?.sidePanel as
+  | typeof chrome.sidePanel
+  | undefined;
 
 const ALARM_NAME = "pr-tracker-refresh";
 const LOCK_BADGE = "🔒";
 
-chrome.runtime.onInstalled.addListener(() => {
+browser.runtime.onInstalled.addListener(() => {
   migrateLegacyVault();
   scheduleAlarm();
   applyDisplayMode();
   applyLockBadge();
 });
 
-chrome.alarms.onAlarm.addListener((alarm) => {
+browser.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
     refresh();
   }
@@ -67,7 +73,7 @@ async function settingsChanged() {
   if (needsRefetch) refresh();
 }
 
-chrome.storage.onChanged.addListener((changes, area) => {
+browser.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && (changes.encryptedPat || changes.settings)) {
     settingsChanged();
   }
@@ -85,26 +91,29 @@ chrome.storage.onChanged.addListener((changes, area) => {
 async function applyDisplayMode() {
   if (!(await isUnlocked())) return;
   const settings = await getSettings();
-  if (settings.displayMode === "sidebar") {
-    await chrome.action.setPopup({ popup: "" });
+  if (settings.displayMode === "sidebar" && sidePanel) {
+    await browser.action.setPopup({ popup: "" });
     try {
-      await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
+      await sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
     } catch {
-      await chrome.action.setPopup({ popup: "src/popup/index.html" });
+      await browser.action.setPopup({ popup: "src/popup/index.html" });
     }
   } else {
-    await chrome.action.setPopup({ popup: "src/popup/index.html" });
-    try {
-      await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: false });
-    } catch {
-      // ignore — older Chrome
+    await browser.action.setPopup({ popup: "src/popup/index.html" });
+    if (sidePanel) {
+      try {
+        await sidePanel.setPanelBehavior({ openPanelOnActionClick: false });
+      } catch {
+        // ignore — older Chrome
+      }
     }
   }
 }
 
-chrome.runtime.onMessage.addListener((message) => {
-  if (message?.type === "REFRESH") refresh();
-  if (message?.type === "REFRESH_TEAM_MEMBERS") refreshTeamMembers();
+browser.runtime.onMessage.addListener((message: unknown) => {
+  const msg = message as Record<string, unknown> | null | undefined;
+  if (msg?.type === "REFRESH") refresh();
+  if (msg?.type === "REFRESH_TEAM_MEMBERS") refreshTeamMembers();
 });
 
 async function refreshTeamMembers() {
@@ -117,13 +126,13 @@ async function refreshTeamMembers() {
 
 async function scheduleAlarm() {
   if (!(await isUnlocked())) {
-    await chrome.alarms.clear(ALARM_NAME);
+    await browser.alarms.clear(ALARM_NAME);
     return;
   }
   const settings = await getSettings();
-  await chrome.alarms.clear(ALARM_NAME);
+  await browser.alarms.clear(ALARM_NAME);
   if (!settings.pat) return;
-  chrome.alarms.create(ALARM_NAME, {
+  browser.alarms.create(ALARM_NAME, {
     periodInMinutes: settings.refreshIntervalMinutes,
     delayInMinutes: settings.refreshIntervalMinutes,
   });
@@ -131,7 +140,7 @@ async function scheduleAlarm() {
 
 async function refresh() {
   if (!(await isVaultPresent())) {
-    await chrome.action.setBadgeText({ text: "" });
+    await browser.action.setBadgeText({ text: "" });
     return;
   }
   if (!(await isUnlocked())) {
@@ -141,13 +150,13 @@ async function refresh() {
   const settings = await getSettings();
   if (!settings.pat) {
     await setCachedData({ prs: [], fetchedAt: new Date().toISOString(), error: null, unconfigured: true });
-    await chrome.action.setBadgeText({ text: "" });
+    await browser.action.setBadgeText({ text: "" });
     return;
   }
-  await chrome.storage.local.set({ syncing: true });
+  await browser.storage.local.set({ syncing: true });
   const data = await fetchAllPRs(settings);
   await setCachedData(data);
-  await chrome.storage.local.set({ syncing: false });
+  await browser.storage.local.set({ syncing: false });
 
   if (!data.error) {
     await reconcileSnoozes(settings, data.prs);
@@ -174,17 +183,17 @@ async function reconcileSnoozes(settings: Settings, freshPRs: PRData[]) {
 
 async function updateBadge(settings: Settings, prs: PRData[]) {
   if (settings.disableToolbarBadge) {
-    await chrome.action.setBadgeText({ text: "" });
+    await browser.action.setBadgeText({ text: "" });
     return;
   }
   const snoozedIds = new Set((settings.snoozedPRs ?? []).map((p) => p.id));
   const actionCount = prs.filter((pr) => !snoozedIds.has(pr.id) && needsAction(pr)).length;
   if (actionCount > 0) {
-    await chrome.action.setBadgeText({ text: String(actionCount) });
-    await chrome.action.setBadgeBackgroundColor({ color: "#e3b341" });
-    await chrome.action.setBadgeTextColor({ color: "#000000" });
+    await browser.action.setBadgeText({ text: String(actionCount) });
+    await browser.action.setBadgeBackgroundColor({ color: "#e3b341" });
+    await browser.action.setBadgeTextColor({ color: "#000000" });
   } else {
-    await chrome.action.setBadgeText({ text: "" });
+    await browser.action.setBadgeText({ text: "" });
   }
 }
 
@@ -199,12 +208,12 @@ async function applyBadgeFromCache() {
 
 async function applyLockBadge() {
   if (!(await isVaultPresent())) {
-    await chrome.action.setBadgeText({ text: "" });
+    await browser.action.setBadgeText({ text: "" });
     return;
   }
   if (!(await isUnlocked())) {
-    await chrome.action.setBadgeText({ text: LOCK_BADGE });
-    await chrome.action.setBadgeBackgroundColor({ color: "#444444" });
+    await browser.action.setBadgeText({ text: LOCK_BADGE });
+    await browser.action.setBadgeBackgroundColor({ color: "#444444" });
     return;
   }
   await applyBadgeFromCache();

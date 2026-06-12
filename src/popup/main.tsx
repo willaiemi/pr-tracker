@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import App from "./App";
 import { getSettings } from "../lib/storage";
+import { browser } from "../lib/browser";
 import "./index.css";
 
 if (new URLSearchParams(window.location.search).get("mode") === "sidebar") {
@@ -42,7 +43,7 @@ async function loadTheme() {
 
 loadTheme();
 
-chrome.storage.onChanged.addListener((changes, area) => {
+browser.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.settings) loadTheme();
 });
 

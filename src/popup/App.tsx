@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { getCachedData, getSettings, saveSettings, setAuthenticatedUser } from "../lib/storage";
 import { needsAction, validateTokenScopes } from "../lib/queries";
 import { DEFAULT_SETTINGS } from "../lib/types";
+import { browser } from "../lib/browser";
 import type { PRData, Settings } from "../lib/types";
 import { isVaultPresent, isUnlocked, encryptPat, migrateLegacyVault } from "../lib/vault";
 import { getGraphqlClient } from "../lib/github";
@@ -35,8 +36,8 @@ export default function App() {
       if (area === "local" && changes.encryptedPat) check();
       if (area === "session" && changes.pat) check();
     };
-    chrome.storage.onChanged.addListener(listener);
-    return () => chrome.storage.onChanged.removeListener(listener);
+    browser.storage.onChanged.addListener(listener);
+    return () => browser.storage.onChanged.removeListener(listener);
   }, []);
 
   if (vaultState === "loading") {
@@ -93,7 +94,7 @@ function ConnectGitHub({
       await setAuthenticatedUser(gqlData.viewer.login);
       await saveSettings(next);
       onConnected(next);
-      chrome.runtime.sendMessage({ type: "REFRESH" });
+      browser.runtime.sendMessage({ type: "REFRESH" });
     } catch (err) {
       setStatus("error");
       setError(err instanceof Error ? err.message : String(err));
@@ -225,7 +226,7 @@ function UnlockedApp({ vaultMissing }: { vaultMissing: boolean }) {
   }, []);
 
   useEffect(() => {
-    chrome.storage.local.get("syncing").then((r) => setSyncing(!!r.syncing));
+    browser.storage.local.get("syncing").then((r) => setSyncing(!!r.syncing));
     // Only auto-refresh on popup open if the cache is older than 60s; saves rate-limit budget.
     // Skip entirely if no token is configured — there's nothing to fetch.
     getCachedData().then((cached) => {
@@ -234,7 +235,7 @@ function UnlockedApp({ vaultMissing }: { vaultMissing: boolean }) {
         ? new Date(cached.fetchedAt).getTime()
         : 0;
       if (Date.now() - fetchedAt > 60_000) {
-        chrome.runtime.sendMessage({ type: "REFRESH" });
+        browser.runtime.sendMessage({ type: "REFRESH" });
       }
     });
     const listener = (
@@ -245,8 +246,8 @@ function UnlockedApp({ vaultMissing }: { vaultMissing: boolean }) {
       if (changes.syncing) setSyncing(!!changes.syncing.newValue);
       if (changes.cachedData) refetch();
     };
-    chrome.storage.onChanged.addListener(listener);
-    return () => chrome.storage.onChanged.removeListener(listener);
+    browser.storage.onChanged.addListener(listener);
+    return () => browser.storage.onChanged.removeListener(listener);
   }, [refetch]);
 
   async function handleHideRepo(repo: string) {
@@ -340,7 +341,7 @@ function UnlockedApp({ vaultMissing }: { vaultMissing: boolean }) {
     await saveSettings(next);
     setSettings(next);
     setWatchModalOpen(false);
-    chrome.runtime.sendMessage({ type: "REFRESH" });
+    browser.runtime.sendMessage({ type: "REFRESH" });
   }
 
   async function handleUnwatch(repo: string, number: number) {
@@ -469,7 +470,7 @@ function UnlockedApp({ vaultMissing }: { vaultMissing: boolean }) {
             )}
             {!unconfigured && (
               <button
-                onClick={() => chrome.runtime.sendMessage({ type: "REFRESH" })}
+                onClick={() => browser.runtime.sendMessage({ type: "REFRESH" })}
                 className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors p-1 rounded"
                 title="Refresh"
               >

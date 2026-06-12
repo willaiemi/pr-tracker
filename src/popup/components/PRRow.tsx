@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { browser } from "../../lib/browser";
 import type { PRData } from "../../lib/types";
 import {
   MyReviewBadge,
@@ -112,8 +113,8 @@ export default function PRRow({
   const sharedMenuProps = {
     pr,
     isSnoozedView,
-    onOpenTab: () => chrome.tabs.create({ url: pr.url }),
-    onOpenWindow: () => chrome.windows.create({ url: pr.url, type: "normal" }),
+    onOpenTab: () => browser.tabs.create({ url: pr.url }),
+    onOpenWindow: () => browser.windows.create({ url: pr.url, type: "normal" }),
     onCopyLink: () => navigator.clipboard.writeText(pr.url),
     onHidePR: () => onHidePR(pr.id),
     onHideAuthor: () => onHideAuthor(pr.author),
@@ -143,7 +144,7 @@ export default function PRRow({
         rel="noopener noreferrer"
         onClick={(e) => {
           e.preventDefault();
-          chrome.tabs.create({ url: pr.url });
+          browser.tabs.create({ url: pr.url });
         }}
         className="flex flex-col gap-1.5 px-3 py-2.5 border-b border-[var(--bg-subtle)] hover:bg-[var(--bg-elevated)] transition-colors cursor-pointer no-underline"
       >

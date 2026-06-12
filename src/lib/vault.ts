@@ -8,6 +8,7 @@ import {
   KDF_ITERATIONS,
   type CipherPayload,
 } from "./crypto";
+import { browser } from "./browser";
 
 const ENCRYPTED_PAT_KEY = "encryptedPat";
 const SESSION_PAT_KEY = "pat";
@@ -21,17 +22,17 @@ interface EncryptedPatBlob {
 }
 
 export async function isVaultPresent(): Promise<boolean> {
-  const r = await chrome.storage.local.get(ENCRYPTED_PAT_KEY);
+  const r = await browser.storage.local.get(ENCRYPTED_PAT_KEY);
   return !!r[ENCRYPTED_PAT_KEY];
 }
 
 export async function isUnlocked(): Promise<boolean> {
-  const r = await chrome.storage.session.get(SESSION_PAT_KEY);
+  const r = await browser.storage.session.get(SESSION_PAT_KEY);
   return !!r[SESSION_PAT_KEY];
 }
 
 export async function getSessionPat(): Promise<string | null> {
-  const r = await chrome.storage.session.get(SESSION_PAT_KEY);
+  const r = await browser.storage.session.get(SESSION_PAT_KEY);
   return (r[SESSION_PAT_KEY] as string | undefined) ?? null;
 }
 
@@ -44,35 +45,35 @@ export async function encryptPat(pat: string, password: string): Promise<void> {
     kdf: { name: "PBKDF2", hash: "SHA-256", iterations: KDF_ITERATIONS, salt: toBase64(salt) },
     payload,
   };
-  await chrome.storage.local.set({ [ENCRYPTED_PAT_KEY]: blob });
-  await chrome.storage.session.set({ [SESSION_PAT_KEY]: pat });
+  await browser.storage.local.set({ [ENCRYPTED_PAT_KEY]: blob });
+  await browser.storage.session.set({ [SESSION_PAT_KEY]: pat });
 }
 
 export async function unlockVault(password: string): Promise<void> {
-  const r = await chrome.storage.local.get(ENCRYPTED_PAT_KEY);
+  const r = await browser.storage.local.get(ENCRYPTED_PAT_KEY);
   const blob = r[ENCRYPTED_PAT_KEY] as EncryptedPatBlob | undefined;
   if (!blob) throw new Error("No encrypted token found.");
   const salt = fromBase64(blob.kdf.salt);
   const key = await deriveKey(password, salt, blob.kdf.iterations);
   // AES-GCM authentication tag verifies the password — throws on mismatch
   const pat = await decryptJson<string>(key, blob.payload);
-  await chrome.storage.session.set({ [SESSION_PAT_KEY]: pat });
+  await browser.storage.session.set({ [SESSION_PAT_KEY]: pat });
 }
 
 export async function clearPat(): Promise<void> {
-  await chrome.storage.local.remove(ENCRYPTED_PAT_KEY);
-  await chrome.storage.session.remove(SESSION_PAT_KEY);
+  await browser.storage.local.remove(ENCRYPTED_PAT_KEY);
+  await browser.storage.session.remove(SESSION_PAT_KEY);
 }
 
 export async function resetVault(): Promise<void> {
-  await chrome.storage.local.remove([ENCRYPTED_PAT_KEY, LEGACY_VAULT_KEY]);
-  await chrome.storage.session.remove(SESSION_PAT_KEY);
+  await browser.storage.local.remove([ENCRYPTED_PAT_KEY, LEGACY_VAULT_KEY]);
+  await browser.storage.session.remove(SESSION_PAT_KEY);
 }
 
 /** Clears any leftover legacy vault blob from the old encrypt-everything design. */
 export async function migrateLegacyVault(): Promise<void> {
-  const r = await chrome.storage.local.get(LEGACY_VAULT_KEY);
+  const r = await browser.storage.local.get(LEGACY_VAULT_KEY);
   if (r[LEGACY_VAULT_KEY]) {
-    await chrome.storage.local.remove(LEGACY_VAULT_KEY);
+    await browser.storage.local.remove(LEGACY_VAULT_KEY);
   }
 }

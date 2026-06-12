@@ -2,9 +2,10 @@ import type { Settings, CachedData } from "./types";
 import { DEFAULT_SETTINGS } from "./types";
 import { getSessionPat } from "./vault";
 import type { TeamCache } from "./teamMembers";
+import { browser } from "./browser";
 
 export async function getSettings(): Promise<Settings> {
-  const r = await chrome.storage.local.get("settings");
+  const r = await browser.storage.local.get("settings");
   const stored = (r.settings as Partial<Settings> | undefined) ?? {};
   const pat = (await getSessionPat()) ?? "";
   return { ...DEFAULT_SETTINGS, ...stored, pat };
@@ -22,41 +23,41 @@ function normalizeSettings(s: Settings): Settings {
 export async function saveSettings(settings: Settings): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const { pat: _pat, ...rest } = settings;
-  await chrome.storage.local.set({ settings: normalizeSettings(rest as Settings) });
+  await browser.storage.local.set({ settings: normalizeSettings(rest as Settings) });
 }
 
 export async function getCachedData(): Promise<CachedData | null> {
-  const r = await chrome.storage.local.get("cachedData");
+  const r = await browser.storage.local.get("cachedData");
   return (r.cachedData as CachedData | undefined) ?? null;
 }
 
 export async function setCachedData(data: CachedData): Promise<void> {
-  await chrome.storage.local.set({ cachedData: data });
+  await browser.storage.local.set({ cachedData: data });
 }
 
 export async function getAuthenticatedUser(): Promise<string | null> {
-  const r = await chrome.storage.local.get("githubUser");
+  const r = await browser.storage.local.get("githubUser");
   return (r.githubUser as string | undefined) ?? null;
 }
 
 export async function setAuthenticatedUser(login: string): Promise<void> {
-  await chrome.storage.local.set({ githubUser: login });
+  await browser.storage.local.set({ githubUser: login });
 }
 
 export async function getTeamMemberCache(): Promise<TeamCache> {
-  const r = await chrome.storage.local.get("teamMembers");
+  const r = await browser.storage.local.get("teamMembers");
   return (r.teamMembers as TeamCache | undefined) ?? {};
 }
 
 export async function setTeamMemberCache(cache: TeamCache): Promise<void> {
-  await chrome.storage.local.set({ teamMembers: cache });
+  await browser.storage.local.set({ teamMembers: cache });
 }
 
 export async function getNoCiContexts(): Promise<boolean> {
-  const r = await chrome.storage.local.get("noCiContexts");
+  const r = await browser.storage.local.get("noCiContexts");
   return (r.noCiContexts as boolean | undefined) ?? false;
 }
 
 export async function setNoCiContexts(value: boolean): Promise<void> {
-  await chrome.storage.local.set({ noCiContexts: value });
+  await browser.storage.local.set({ noCiContexts: value });
 }
