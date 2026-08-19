@@ -83,10 +83,10 @@ const ciIcons: Record<CIStatus, { icon: string; cls: string; label: string }> = 
   unknown: { icon: "○", cls: "text-[var(--text-secondary)]", label: "No CI" },
 };
 
-export function CIBadge({ status }: { status: CIStatus }) {
+export function CIBadge({ status, unavailable }: { status: CIStatus; unavailable?: boolean }) {
   const { icon, cls, label } = ciIcons[status];
   return (
-    <span className={`text-xs font-mono ${cls}`} title={label}>
+    <span className={`text-xs font-mono ${cls}`} title={unavailable ? "CI status unavailable" : label}>
       {icon}
     </span>
   );

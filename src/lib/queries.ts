@@ -486,13 +486,21 @@ function deriveCi(
   return { ciStatus, ciTotal, ciFailed };
 }
 
+interface ActionsCIResult {
+  ciStatus: CIStatus;
+  ciTotal: number;
+  ciFailed: number;
+  unavailable: boolean; // true when the lookup itself failed (network/HTTP) — distinct from a genuine zero-runs answer
+}
+
 async function fetchActionsCI(
   pat: string,
   owner: string,
   repo: string,
   sha: string
-): Promise<{ ciStatus: CIStatus; ciTotal: number; ciFailed: number }> {
-  const unknown = { ciStatus: "unknown" as CIStatus, ciTotal: 0, ciFailed: 0 };
+): Promise<ActionsCIResult> {
+  const noRuns = { ciStatus: "unknown" as CIStatus, ciTotal: 0, ciFailed: 0, unavailable: false };
+  const failed = { ciStatus: "unknown" as CIStatus, ciTotal: 0, ciFailed: 0, unavailable: true };
   let resp: Response;
   try {
     resp = await fetch(
@@ -506,32 +514,34 @@ async function fetchActionsCI(
       }
     );
   } catch {
-    return unknown;
+    return failed;
   }
-  if (!resp.ok) return unknown;
+  if (!resp.ok) return failed;
 
   let data: { workflow_runs?: Array<{ status: string; conclusion: string | null }> };
   try {
     data = await resp.json();
   } catch {
-    return unknown;
+    return failed;
   }
 
   const runs = data.workflow_runs ?? [];
-  if (runs.length === 0) return unknown;
+  if (runs.length === 0) return noRuns;
 
   const failedConclusions = new Set(["failure", "timed_out", "action_required"]);
   const pendingStatuses = new Set(["in_progress", "queued", "waiting", "requested", "pending"]);
 
-  const failed = runs.filter(
+  const failedRuns = runs.filter(
     (r) => r.status === "completed" && failedConclusions.has(r.conclusion ?? "")
   );
   const stillRunning = runs.filter((r) => pendingStatuses.has(r.status));
 
   // A failure is definitive even if other runs are still in progress
-  if (failed.length > 0) return { ciStatus: "failure", ciTotal: runs.length, ciFailed: failed.length };
-  if (stillRunning.length > 0) return { ciStatus: "pending", ciTotal: runs.length, ciFailed: 0 };
-  return { ciStatus: "success", ciTotal: runs.length, ciFailed: 0 };
+  if (failedRuns.length > 0)
+    return { ciStatus: "failure", ciTotal: runs.length, ciFailed: failedRuns.length, unavailable: false };
+  if (stillRunning.length > 0)
+    return { ciStatus: "pending", ciTotal: runs.length, ciFailed: 0, unavailable: false };
+  return { ciStatus: "success", ciTotal: runs.length, ciFailed: 0, unavailable: false };
 }
 
 function reapplyAttentionAfterCIUpdate(pr: PRData): void {
@@ -562,6 +572,7 @@ async function supplementActionsCI(pat: string, prs: PRData[]): Promise<void> {
     qualifying.map(async (pr) => {
       const [owner, repo] = pr.repo.split("/");
       const result = await fetchActionsCI(pat, owner, repo, pr.headSha);
+      pr.ciUnavailable = result.unavailable;
       if (result.ciStatus !== "unknown") {
         pr.ciStatus = result.ciStatus;
         pr.ciTotal = result.ciTotal;
@@ -790,6 +801,34 @@ async function runSearchQuery(
   return { prs, rateLimitRemaining, truncated };
 }
 
+// ---------- Partial-failure handling ----------
+
+const RESURRECT_MAX_CACHE_AGE_MS = 60 * 60 * 1000; // 1 hour
+
+/**
+ * Re-inserts cached PRs whose source failed this cycle, so one bad query
+ * doesn't make its PRs disappear from the list. Mutates `byId` in place.
+ *
+ * Skips PRs already present (a source that succeeded already produced the
+ * fresh copy — that one wins) and skips entirely once the cache is old
+ * enough that "still there" would be a guess rather than a fact.
+ */
+export function mergeStaleSources(
+  byId: Map<number, PRData>,
+  cachedPRs: PRData[],
+  failedLabels: string[],
+  cacheAgeMs: number
+): void {
+  if (failedLabels.length === 0 || cacheAgeMs > RESURRECT_MAX_CACHE_AGE_MS) return;
+  const failedSet = new Set(failedLabels);
+  for (const pr of cachedPRs) {
+    if (byId.has(pr.id)) continue;
+    if (pr.matchedSources.some((s) => failedSet.has(s))) {
+      byId.set(pr.id, pr);
+    }
+  }
+}
+
 // ---------- Public API ----------
 
 const REQUIRED_CLASSIC_SCOPES = ["repo", "read:org"] as const;
@@ -853,6 +892,9 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
   }
 
   const client = getGraphqlClient(settings.pat);
+  // Hoisted so both the partial-failure merge below and the catch-all fallback
+  // can use the same cache read instead of racing two separate reads.
+  const previousData = await getCachedData();
 
   try {
     const [myLogin, teamResolution] = await Promise.all([
@@ -928,8 +970,10 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
     const watchedEntries = settings.watchedPRs ?? [];
     const withContexts = !(await getNoCiContexts());
     const watchedQuery = withContexts ? WATCHED_PR_QUERY : WATCHED_PR_QUERY_NO_CONTEXTS;
-    const [results, watchedFetches] = await Promise.all([
-      Promise.all(queryDefs.map(({ query, label }) => runSearchQuery(client, query, label, myLogin, withContexts))),
+    const [searchSettled, watchedFetches] = await Promise.all([
+      Promise.allSettled(
+        queryDefs.map(({ query, label }) => runSearchQuery(client, query, label, myLogin, withContexts))
+      ),
       Promise.allSettled(
         watchedEntries.map(async (w) => {
           const [owner, name] = w.repo.split("/");
@@ -951,6 +995,23 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
       ),
     ]);
 
+    // Split search results into what succeeded vs. which source labels failed.
+    const results: QueryRunResult[] = [];
+    const failedLabels: string[] = [];
+    searchSettled.forEach((r, i) => {
+      if (r.status === "fulfilled") results.push(r.value);
+      else failedLabels.push(queryDefs[i].label);
+    });
+
+    // Every configured source failed — there's no partial data worth assembling.
+    // Fall through to the catch below so we return the last-good cache marked
+    // stale instead of a list built from nothing.
+    if (queryDefs.length > 0 && results.length === 0) {
+      throw new Error(
+        `GitHub search failed for all sources (${failedLabels.length}/${queryDefs.length})`
+      );
+    }
+
     // Dedupe by databaseId, tracking all matched sources per PR
     const byId = new Map<number, PRData>();
     for (const result of results) {
@@ -968,8 +1029,12 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
     const resolvedWatched: Array<{ repo: string; number: number; id: number; nodeId: string; title: string }> = [];
     for (let i = 0; i < watchedFetches.length; i++) {
       const r = watchedFetches[i];
-      if (r.status !== "fulfilled" || !r.value) continue;
+      if (r.status !== "fulfilled") {
+        if (!failedLabels.includes("watched")) failedLabels.push("watched");
+        continue;
+      }
       const pr = r.value;
+      if (!pr) continue;
       const existing = byId.get(pr.id);
       if (!existing) {
         byId.set(pr.id, pr);
@@ -982,6 +1047,14 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
         resolvedWatched.push({ repo: w.repo, number: w.number, id: pr.id, nodeId: pr.nodeId, title: pr.title });
       }
     }
+
+    // Resurrect cached PRs from sources that failed this cycle so a single bad
+    // query doesn't make its PRs vanish from the list. Skipped once the cache
+    // itself is too old to trust as a stand-in for "still there".
+    const cacheAgeMs = previousData?.fetchedAt
+      ? Date.now() - new Date(previousData.fetchedAt).getTime()
+      : Infinity;
+    mergeStaleSources(byId, previousData?.prs ?? [], failedLabels, cacheAgeMs);
 
     // Write back resolved id/nodeId/title for newly-added watched entries
     if (resolvedWatched.length > 0) {
@@ -1011,7 +1084,6 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
     });
 
     // Reuse cached PRs whose updatedAt didn't change — preserves transient state.
-    const previousData = await getCachedData();
     const prevById = new Map<number, PRData>();
     for (const pr of previousData?.prs ?? []) prevById.set(pr.id, pr);
     allPRs = allPRs.map((pr) => {
@@ -1023,11 +1095,14 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
           // state/isInMergeQueue: PR lifecycle events don't always bump updatedAt
           // ciStatus/ciTotal/ciFailed: CI runs are async and don't bump updatedAt
           // mergeable/mergeableState: GitHub recomputes mergeability async (base branch changes, etc.)
+          // ciUnavailable: reset here so a past Actions-lookup failure doesn't stick forever —
+          // supplementActionsCI (below) re-derives it for any PR still pending/unknown.
           state: pr.state,
           isInMergeQueue: pr.isInMergeQueue,
           ciStatus: pr.ciStatus,
           ciTotal: pr.ciTotal,
           ciFailed: pr.ciFailed,
+          ciUnavailable: pr.ciUnavailable ?? false,
           mergeable: pr.mergeable,
           mergeableState: pr.mergeableState,
           matchedSources: pr.matchedSources,
@@ -1078,7 +1153,8 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
       return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
     });
 
-    // Lightweight rate-limit warning surfaced via error field
+    // Lightweight rate-limit notice — benign, kept out of the `error` field so it
+    // never renders like a hard failure.
     const minRemaining = results
       .map((r) => r.rateLimitRemaining)
       .filter((v): v is number => v != null)
@@ -1089,12 +1165,28 @@ export async function fetchAllPRs(settings: Settings): Promise<CachedData> {
     }
 
     const teamErrors = Object.keys(teamResolution.errors).length > 0 ? teamResolution.errors : undefined;
-    return { prs, fetchedAt: new Date().toISOString(), error: warning, teamErrors };
-  } catch (err) {
+    const uniqueFailedLabels = [...new Set(failedLabels)];
     return {
-      prs: [],
+      prs,
       fetchedAt: new Date().toISOString(),
+      error: null,
+      warning,
+      // Explicitly reset on every success (full or partial) — otherwise a single
+      // bad cycle would leave the app marked stale forever.
+      stale: uniqueFailedLabels.length > 0,
+      failedSources: uniqueFailedLabels.length > 0 ? uniqueFailedLabels : undefined,
+      teamErrors,
+    };
+  } catch (err) {
+    // Preserve whatever we had — an empty list on failure is what made the app
+    // unusable in the first place. fetchedAt keeps describing the age of the
+    // (stale) data; lastAttemptAt records when this failed attempt ran.
+    return {
+      prs: previousData?.prs ?? [],
+      fetchedAt: previousData?.fetchedAt ?? new Date().toISOString(),
+      lastAttemptAt: new Date().toISOString(),
       error: err instanceof Error ? err.message : String(err),
+      stale: true,
     };
   }
 }

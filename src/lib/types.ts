@@ -124,6 +124,7 @@ export interface PRData {
   ciStatus: CIStatus;
   ciTotal: number;
   ciFailed: number;
+  ciUnavailable?: boolean; // Actions REST lookup failed (network/HTTP) — distinct from a genuine "no CI configured"
 
   state: "OPEN" | "CLOSED" | "MERGED";
   isInMergeQueue: boolean;
@@ -140,8 +141,12 @@ export interface PRData {
 
 export interface CachedData {
   prs: PRData[];
-  fetchedAt: string;
-  error: string | null;
+  fetchedAt: string; // age of the PR data itself — untouched by a failed refresh
+  error: string | null; // hard failure message; null on success or partial success
+  warning?: string | null; // benign notice (e.g. low rate limit) — never rendered as an error
+  stale?: boolean; // last refresh attempt failed (fully or partially); prs/fetchedAt describe older data
+  failedSources?: string[]; // labels of source queries that failed on a partial failure
+  lastAttemptAt?: string; // ISO timestamp of the last (possibly failed) refresh attempt
   teamErrors?: Record<string, string>; // "org/team-slug" -> error message
   unconfigured?: boolean; // true when no PAT is configured — UI shows friendly empty-state instead of error
 }

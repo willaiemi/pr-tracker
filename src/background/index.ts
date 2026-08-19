@@ -158,7 +158,10 @@ async function refresh() {
   await setCachedData(data);
   await browser.storage.local.set({ syncing: false });
 
-  if (!data.error) {
+  // A partial failure leaves `error` null but `prs` assembled from fewer
+  // sources than usual — reconciling snoozes against that list would
+  // permanently un-snooze PRs whose source merely errored this cycle.
+  if (!data.error && !data.stale) {
     await reconcileSnoozes(settings, data.prs);
   }
 

@@ -464,15 +464,23 @@ function UnlockedApp({ vaultMissing }: { vaultMissing: boolean }) {
         {view === "prs" && (
           <div className="flex items-center gap-2">
             {!unconfigured && elapsed !== null && (
-              <span className="text-[var(--text-secondary)] text-xs tabular-nums">
-                {formatElapsed(elapsed)}
+              <span
+                className={`text-xs tabular-nums ${
+                  data?.stale ? "text-[var(--warning)]" : "text-[var(--text-secondary)]"
+                }`}
+              >
+                {data?.stale ? `stale · ${formatElapsed(elapsed)}` : formatElapsed(elapsed)}
               </span>
             )}
             {!unconfigured && (
               <button
                 onClick={() => browser.runtime.sendMessage({ type: "REFRESH" })}
-                className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] transition-colors p-1 rounded"
-                title="Refresh"
+                className={`transition-colors p-1 rounded ${
+                  data?.error
+                    ? "text-[var(--danger)] hover:text-[var(--danger)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                }`}
+                title={data?.error ? `Refresh failed: ${data.error}` : "Refresh"}
               >
                 <svg
                   width="14"
@@ -600,8 +608,13 @@ function UnlockedApp({ vaultMissing }: { vaultMissing: boolean }) {
         ) : (
           <>
             {data?.error && (
-              <div className="px-3 py-2 text-[var(--danger)] text-xs bg-[var(--bg-elevated)] border-b border-[var(--bg-subtle)]">
-                {data.error}
+              <div className="px-3 py-2 text-[var(--text-secondary)] text-xs bg-[var(--bg-elevated)] border-b border-[var(--bg-subtle)]">
+                Couldn't refresh — showing data from {elapsed !== null ? formatElapsed(elapsed) : "before"}
+              </div>
+            )}
+            {data?.warning && (
+              <div className="px-3 py-2 text-[var(--text-secondary)] text-xs bg-[var(--bg-elevated)] border-b border-[var(--bg-subtle)]">
+                {data.warning}
               </div>
             )}
             {isLoading && prs.length === 0 && (
@@ -609,7 +622,7 @@ function UnlockedApp({ vaultMissing }: { vaultMissing: boolean }) {
                 Loading…
               </div>
             )}
-            {!isLoading && prs.length === 0 && !data?.error && (
+            {!isLoading && prs.length === 0 && !data?.stale && (
               <div className="flex flex-col items-center justify-center py-12 gap-2 text-[var(--text-secondary)]">
                 <svg
                   width="24"

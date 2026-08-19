@@ -158,7 +158,7 @@ export default function PRRow({
               Draft
             </span>
           )}
-          <CIBadge status={pr.ciStatus} />
+          <CIBadge status={pr.ciStatus} unavailable={pr.ciUnavailable} />
           <MergeabilityBadge pr={pr} />
           <span className="ml-auto text-[var(--text-secondary)] text-xs">
             {timeAgo(pr.updatedAt || pr.createdAt)}
